@@ -72,6 +72,7 @@ const PARQUET_EXPORTER_URN: &str = "urn:otel:exporter:parquet";
 /// Parquet exporter for OTAP Data
 pub struct ParquetExporter {
     config: config::Config,
+    backend: Option<Arc<dyn writer::FileSinkFactory>>,
     token_provider: Option<
         Box<dyn otel_arrow_dfe_engine::shared::capability::auth::bearer_token_provider::BearerTokenProvider>,
     >,
@@ -122,6 +123,7 @@ impl ParquetExporter {
         // Prefer using from_config in the factory path so metrics are properly wired.
         Self {
             config,
+            backend: None,
             token_provider: None,
             io_metrics: None,
         }
@@ -142,9 +144,27 @@ impl ParquetExporter {
 
         Ok(ParquetExporter {
             config,
+            backend: None,
             token_provider: None,
             io_metrics: Some(io_metrics),
         })
+    }
+
+    /// Inject an external file backend without duplicating OTAP processing.
+    ///
+    /// Exporter boundary metrics are still recorded. Parquet file and row
+    /// metrics are not, because the backend owns its file I/O.
+    pub fn with_backend(mut self, backend: Arc<dyn writer::FileSinkFactory>) -> Self {
+        self.backend = Some(backend);
+        self
+    }
+
+    fn record_writer_stats(&mut self, stats: writer::WriteStats) {
+        if self.backend.is_none()
+            && let Some(io) = self.io_metrics.as_mut()
+        {
+            record_io_metrics(io, stats);
+        }
     }
 
     fn terminal_state(
@@ -206,7 +226,7 @@ impl Exporter<OtapPdata> for ParquetExporter {
                 }
             })?;
 
-        let writer_options = self.config.writer_options.unwrap_or_default();
+        let writer_options = self.config.writer_options.take().unwrap_or_default();
 
         // if threshold set to flush old messages, get the timer interval. If timer interval isn't
         // configured, we use a default period of 5s
@@ -226,22 +246,47 @@ impl Exporter<OtapPdata> for ParquetExporter {
         }
 
         let mut writer = writer::WriterManager::new(object_store, writer_options);
+        if let Some(backend) = &self.backend {
+            writer = writer.with_backend(Arc::clone(backend));
+        }
         let mut batch_id = 0;
         let mut id_generator = PartitionSequenceIdGenerator::new();
 
         loop {
-            match msg_chan.recv().await? {
+            let accepting_pdata = !writer.is_backpressured();
+            let message = {
+                let progress = writer.progress().fuse();
+                let receive = msg_chan.recv_when(accepting_pdata).fuse();
+                pin_mut!(progress, receive);
+                futures::select_biased! {
+                    completed = progress => {
+                        match completed {
+                            Ok(stats) => {
+                                self.record_writer_stats(stats);
+                            }
+                            Err(error) => {
+                                self.record_writer_stats(error.stats);
+                                return Err(Error::ExporterError {
+                                    exporter: exporter_id.clone(),
+                                    kind: ExporterErrorKind::Transport,
+                                    source_detail: format_error_sources(&error),
+                                    error: format!("File publication failed: {error}"),
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                    message = receive => message?,
+                }
+            };
+            match message {
                 Message::Control(NodeControlMsg::TimerTick { .. }) => {
                     match writer.flush_aged_beyond_threshold().await {
                         Ok(stats) => {
-                            if let Some(io) = self.io_metrics.as_mut() {
-                                record_io_metrics(io, stats);
-                            }
+                            self.record_writer_stats(stats);
                         }
                         Err(e) => {
-                            if let Some(io) = self.io_metrics.as_mut() {
-                                record_io_metrics(io, e.stats);
-                            }
+                            self.record_writer_stats(e.stats);
                             // TODO - this is not the error handling we want long term.  eventually we
                             // should have the concept of retryable & non-retryable errors and use Nack
                             //  message + a Retry processor to handle this gracefully
@@ -296,15 +341,11 @@ impl Exporter<OtapPdata> for ParquetExporter {
                         flush_result = flush_all => {
                             match flush_result {
                                 Ok(stats) => {
-                                    if let Some(io) = self.io_metrics.as_mut() {
-                                        record_io_metrics(io, stats);
-                                    }
+                                    self.record_writer_stats(stats);
                                     Ok(Self::terminal_state(deadline, self.io_metrics))
                                 }
                                 Err(e) => {
-                                    if let Some(io) = self.io_metrics.as_mut() {
-                                        record_io_metrics(io, e.stats);
-                                    }
+                                    self.record_writer_stats(e.stats);
                                     let source_detail = format_error_sources(&e);
                                     Err(Error::ExporterError {
                                         exporter: exporter_id.clone(),
@@ -409,6 +450,23 @@ impl Exporter<OtapPdata> for ParquetExporter {
                         });
                     }
 
+                    if let Some(backend) = &self.backend
+                        && let Err(e) = backend.prepare(&mut otap_batch)
+                    {
+                        if let (Some(io), Some(attempt)) = (self.io_metrics.as_mut(), attempt) {
+                            let err = attempt.failed(e.to_string());
+                            let completed = attempt.complete::<(), String>(Err(err));
+                            _ = io.boundary.record(completed);
+                        }
+                        let source_detail = format_error_sources(&e);
+                        return Err(Error::ExporterError {
+                            exporter: exporter_id.clone(),
+                            kind: ExporterErrorKind::Other,
+                            error: format!("External file backend preparation failed: {e}"),
+                            source_detail,
+                        });
+                    }
+
                     // compute any partitions
                     let partitions = match self.config.partitioning_strategies.as_ref() {
                         Some(strategies) => partition(otap_batch, strategies),
@@ -432,22 +490,18 @@ impl Exporter<OtapPdata> for ParquetExporter {
                     batch_id += 1;
                     match writer.write(&writes).await {
                         Ok(stats) => {
-                            if let Some(io) = self.io_metrics.as_mut() {
-                                record_io_metrics(io, stats);
-                                if let Some(attempt) = attempt {
-                                    let completed = attempt.complete::<(), String>(Ok(()));
-                                    _ = io.boundary.record(completed);
-                                }
+                            self.record_writer_stats(stats);
+                            if let (Some(io), Some(attempt)) = (self.io_metrics.as_mut(), attempt) {
+                                let completed = attempt.complete::<(), String>(Ok(()));
+                                _ = io.boundary.record(completed);
                             }
                         }
                         Err(e) => {
-                            if let Some(io) = self.io_metrics.as_mut() {
-                                record_io_metrics(io, e.stats);
-                                if let Some(attempt) = attempt {
-                                    let err = attempt.failed(e.to_string());
-                                    let completed = attempt.complete::<(), String>(Err(err));
-                                    _ = io.boundary.record(completed);
-                                }
+                            self.record_writer_stats(e.stats);
+                            if let (Some(io), Some(attempt)) = (self.io_metrics.as_mut(), attempt) {
+                                let err = attempt.failed(e.to_string());
+                                let completed = attempt.complete::<(), String>(Err(err));
+                                _ = io.boundary.record(completed);
                             }
                             // TODO - this is not the error handling we want long term.
                             // eventually we should have the concept of retryable & non-retryable errors and
@@ -2023,6 +2077,180 @@ mod test {
         let stats = writer::WriteStats::default();
         record_io_metrics(&mut io, stats);
 
+        assert_eq!(
+            io.files
+                .get(metrics::ParquetExporterFileAttributes {
+                    operation: metrics::FileOperation::Created,
+                })
+                .operations
+                .get(),
+            0
+        );
+        assert_eq!(io.rows.written.get(), 0);
+    }
+
+    #[derive(Default)]
+    struct RecordingBackend {
+        prepared: Arc<std::sync::atomic::AtomicUsize>,
+        draining: Arc<std::sync::atomic::AtomicBool>,
+        // (path, published through close_forced)
+        closed: Arc<std::sync::Mutex<Vec<(String, bool)>>>,
+    }
+
+    struct RecordingSink {
+        path: String,
+        closed: Arc<std::sync::Mutex<Vec<(String, bool)>>>,
+    }
+
+    impl RecordingSink {
+        fn publish(&self, forced: bool) -> Result<(), parquet::errors::ParquetError> {
+            self.closed
+                .lock()
+                .map_err(|_| parquet::errors::ParquetError::General("lock poisoned".into()))?
+                .push((self.path.clone(), forced));
+            Ok(())
+        }
+    }
+
+    #[async_trait(?Send)]
+    impl writer::FileSink for RecordingSink {
+        async fn write(
+            &mut self,
+            _batch: &RecordBatch,
+        ) -> Result<(), parquet::errors::ParquetError> {
+            Ok(())
+        }
+
+        async fn close(self: Box<Self>) -> Result<(), parquet::errors::ParquetError> {
+            self.publish(false)
+        }
+
+        async fn close_forced(self: Box<Self>) -> Result<(), parquet::errors::ParquetError> {
+            self.publish(true)
+        }
+    }
+
+    impl writer::FileSinkFactory for RecordingBackend {
+        fn create(
+            &self,
+            path: &str,
+            _schema: arrow::datatypes::SchemaRef,
+        ) -> Result<Box<dyn writer::FileSink>, parquet::errors::ParquetError> {
+            Ok(Box::new(RecordingSink {
+                path: path.to_owned(),
+                closed: Arc::clone(&self.closed),
+            }))
+        }
+
+        fn prepare(
+            &self,
+            _records: &mut records::OtapParquetRecords,
+        ) -> Result<(), parquet::errors::ParquetError> {
+            _ = self
+                .prepared
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn max_pending_files(&self) -> Option<usize> {
+            Some(8)
+        }
+
+        fn start_draining(&self) -> Result<(), parquet::errors::ParquetError> {
+            self.draining
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    /// Scenario: an exporter with a pipelined external file backend receives one logs batch
+    /// and shuts down, once with files left open until shutdown and once with a one-row file
+    /// target that schedules every file right after the write.
+    /// Guarantees: the backend prepares the batch once and receives every child payload file
+    /// before the parent logs file. Files left open until shutdown are published with
+    /// `close_forced` after draining starts, files scheduled before shutdown are published
+    /// with `close` by the receive loop, and the exporter writes no Parquet files of its own.
+    #[test]
+    fn external_backend_publishes_children_before_parents() {
+        for (target_rows_per_file, expect_forced) in [(None, true), (Some(1), false)] {
+            let test_runtime = TestRuntime::<OtapPdata>::new();
+            let temp_dir = tempfile::tempdir().unwrap();
+            let base_dir: String = temp_dir.path().to_str().unwrap().into();
+            let backend = Arc::new(RecordingBackend::default());
+            let exporter = ParquetExporter::new(config::Config {
+                storage: object_store::StorageType::File {
+                    base_uri: base_dir.clone(),
+                },
+                retry: None,
+                partitioning_strategies: None,
+                writer_options: target_rows_per_file.map(|rows| WriterOptions {
+                    target_rows_per_file: Some(rows),
+                    flush_when_older_than: None,
+                }),
+            })
+            .with_dummy_metrics()
+            .with_backend(backend.clone());
+            let exporter = ExporterWrapper::<OtapPdata>::local::<ParquetExporter>(
+                exporter,
+                test_node(test_runtime.config().name.clone()),
+                Arc::new(NodeUserConfig::new_exporter_config(PARQUET_EXPORTER_URN)),
+                test_runtime.config(),
+            );
+            test_runtime
+                .set_exporter(exporter)
+                .run_test(logs_scenario(10, Duration::from_secs(5)))
+                .run_validation(move |_ctx, exporter_result| {
+                    Box::pin(async move {
+                        exporter_result.unwrap();
+                        assert_eq!(
+                            backend.prepared.load(std::sync::atomic::Ordering::Relaxed),
+                            1
+                        );
+                        assert!(backend.draining.load(std::sync::atomic::Ordering::Relaxed));
+                        let closed = backend.closed.lock().unwrap().clone();
+                        let prefixes = closed
+                            .iter()
+                            .map(|(path, _)| path.split('/').next().unwrap_or_default())
+                            .collect::<Vec<_>>();
+                        assert_eq!(prefixes.len(), 4, "{closed:?}");
+                        assert_eq!(prefixes.last(), Some(&"logs"), "{closed:?}");
+                        for child in ["log_attrs", "resource_attrs", "scope_attrs"] {
+                            assert!(prefixes.contains(&child), "{closed:?}");
+                        }
+                        assert!(
+                            closed.iter().all(|(_, forced)| *forced == expect_forced),
+                            "{closed:?}"
+                        );
+                        assert!(
+                            std::fs::read_dir(&base_dir).unwrap().next().is_none(),
+                            "the exporter must not write its own files"
+                        );
+                    })
+                });
+        }
+    }
+
+    /// Scenario: an exporter with an external file backend records writer stats.
+    /// Guarantees: exporter boundary metrics stay registered, while Parquet file and row
+    /// counters are not touched because the backend owns its file I/O.
+    #[test]
+    fn external_backend_skips_parquet_file_metrics() {
+        let mut exporter = ParquetExporter::new(config::Config {
+            storage: object_store::StorageType::File {
+                base_uri: "unused".into(),
+            },
+            retry: None,
+            partitioning_strategies: None,
+            writer_options: None,
+        })
+        .with_dummy_metrics()
+        .with_backend(Arc::new(RecordingBackend::default()));
+        exporter.record_writer_stats(writer::WriteStats {
+            files_created: 1,
+            rows_written: 3,
+            ..Default::default()
+        });
+        let io = exporter.io_metrics.as_ref().unwrap();
         assert_eq!(
             io.files
                 .get(metrics::ParquetExporterFileAttributes {
