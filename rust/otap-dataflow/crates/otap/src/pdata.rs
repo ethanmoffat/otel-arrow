@@ -20,7 +20,7 @@ use std::num::NonZeroU64;
 use async_trait::async_trait;
 use otel_arrow_dfe_config::context::authorized_identity::AuthorizedIdentityPolicy;
 use otel_arrow_dfe_config::context::transport_headers::{TransportHeaders, TransportHeadersData};
-use otel_arrow_dfe_config::{PortName, SignalType};
+use otel_arrow_dfe_config::{PortName, SignalSet, SignalType};
 use otel_arrow_dfe_engine::_private::AckNackRouting;
 use otel_arrow_dfe_engine::capability::auth::AuthorizedIdentity;
 use otel_arrow_dfe_engine::control::{
@@ -783,6 +783,20 @@ impl OtapPdata {
     #[must_use]
     pub fn signal_type(&self) -> SignalType {
         self.payload.signal_type()
+    }
+
+    /// Returns the semantic signals carried by this pdata.
+    ///
+    /// Standard telemetry always carries exactly one signal.
+    #[must_use]
+    pub fn semantic_signals(&self) -> SignalSet {
+        self.payload.semantic_signals()
+    }
+
+    /// Returns the semantic signal when this pdata carries exactly one.
+    #[must_use]
+    pub fn single_signal(&self) -> Option<SignalType> {
+        self.payload.single_signal()
     }
 
     /// True if the payload is empty. By definition, we can skip sending an

@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use arrow::array::RecordBatch;
 use bytes::Bytes;
-use otel_arrow_dfe_config::SignalType;
+use otel_arrow_dfe_config::{SignalSet, SignalType};
 
 use crate::otap::memory;
 
@@ -402,6 +402,18 @@ impl PdataArrowRecordSet {
     #[must_use]
     pub const fn signal_type(&self) -> SignalType {
         self.signal
+    }
+
+    /// Semantic signals carried outside the representation-specific tables.
+    #[must_use]
+    pub const fn semantic_signals(&self) -> SignalSet {
+        SignalSet::single(self.signal)
+    }
+
+    /// Returns the semantic signal when the record set carries exactly one.
+    #[must_use]
+    pub fn single_signal(&self) -> Option<SignalType> {
+        self.semantic_signals().single_signal()
     }
 
     /// Format-defined number of root items.

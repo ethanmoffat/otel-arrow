@@ -63,6 +63,74 @@ pub enum SignalType {
     Logs,
 }
 
+/// The set of semantic signals carried by one pdata message.
+///
+/// A semantic signal states what OpenTelemetry data means, independent of how
+/// the message is physically represented. Standard telemetry always carries
+/// exactly one signal. An empty set is valid only for a registered pluggable
+/// Arrow representation whose contract carries non-signal content.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SignalSet(u8);
+
+impl SignalSet {
+    const ALL: [SignalType; 3] = [SignalType::Traces, SignalType::Metrics, SignalType::Logs];
+
+    /// Returns the set with no semantic signals.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    /// Returns the set containing exactly one semantic signal.
+    #[must_use]
+    pub const fn single(signal: SignalType) -> Self {
+        Self(Self::bit(signal))
+    }
+
+    /// Returns true when the set contains no semantic signals.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Returns true when the set contains `signal`.
+    #[must_use]
+    pub const fn contains(self, signal: SignalType) -> bool {
+        self.0 & Self::bit(signal) != 0
+    }
+
+    /// Iterates the signals in the set in traces, metrics, logs order.
+    pub fn iter(self) -> impl Iterator<Item = SignalType> {
+        Self::ALL
+            .into_iter()
+            .filter(move |signal| self.contains(*signal))
+    }
+
+    /// Returns the signal when the set contains exactly one, otherwise `None`.
+    #[must_use]
+    pub fn single_signal(self) -> Option<SignalType> {
+        let mut signals = self.iter();
+        match (signals.next(), signals.next()) {
+            (Some(signal), None) => Some(signal),
+            _ => None,
+        }
+    }
+
+    const fn bit(signal: SignalType) -> u8 {
+        match signal {
+            SignalType::Traces => 1,
+            SignalType::Metrics => 1 << 1,
+            SignalType::Logs => 1 << 2,
+        }
+    }
+}
+
+impl std::fmt::Debug for SignalSet {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_set().entries(self.iter()).finish()
+    }
+}
+
 /// The id of a pipeline group.
 pub type PipelineGroupId = Cow<'static, str>;
 
@@ -161,4 +229,34 @@ pub struct DeployedPipelineKey {
     /// created by live reconfiguration rollouts.
     #[serde(default)]
     pub deployment_generation: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SignalSet, SignalType};
+
+    /// Scenario: Empty and single-signal sets are built for every signal type.
+    /// Guarantees: An empty set contains no signal and has no single signal, and
+    /// a single-signal set contains and reports exactly the signal it was built from.
+    #[test]
+    fn signal_set_empty_and_single() {
+        let empty = SignalSet::empty();
+        assert!(empty.is_empty());
+        assert_eq!(empty.iter().count(), 0);
+        assert_eq!(empty.single_signal(), None);
+
+        for signal in [SignalType::Traces, SignalType::Metrics, SignalType::Logs] {
+            let set = SignalSet::single(signal);
+            assert!(!set.is_empty());
+            assert_eq!(set.iter().collect::<Vec<_>>(), [signal]);
+            assert_eq!(set.single_signal(), Some(signal));
+            assert_eq!(
+                [SignalType::Traces, SignalType::Metrics, SignalType::Logs]
+                    .into_iter()
+                    .filter(|other| set.contains(*other))
+                    .collect::<Vec<_>>(),
+                [signal]
+            );
+        }
+    }
 }

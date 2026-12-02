@@ -6,7 +6,7 @@
 use std::{borrow::Cow, future::Future};
 
 use bytes::Bytes;
-use otel_arrow_dfe_config::SignalType;
+use otel_arrow_dfe_config::{SignalSet, SignalType};
 use otel_arrow_dfe_pdata::proto::OtlpProtoMessage;
 use otel_arrow_dfe_pdata::{
     OtapArrowRecords, OtapPayloadHelpers, OtlpProtoBytes, PdataArrowRecordSet, PdataRepresentation,
@@ -41,6 +41,14 @@ impl PayloadStorage {
             Self::Encoded(encoded) => encoded.signal_type(),
             Self::OtapRecords(records) => records.signal_type(),
             Self::PdataArrow(records) => records.signal_type(),
+        }
+    }
+
+    fn semantic_signals(&self) -> SignalSet {
+        match self {
+            Self::Encoded(encoded) => SignalSet::single(encoded.signal_type()),
+            Self::OtapRecords(records) => SignalSet::single(records.signal_type()),
+            Self::PdataArrow(records) => records.semantic_signals(),
         }
     }
 
@@ -365,6 +373,20 @@ impl PdataPayload {
     #[must_use]
     pub fn signal_type(&self) -> SignalType {
         self.storage.signal_type()
+    }
+
+    /// Returns the semantic signals carried by the payload.
+    ///
+    /// Standard telemetry always carries exactly one signal.
+    #[must_use]
+    pub fn semantic_signals(&self) -> SignalSet {
+        self.storage.semantic_signals()
+    }
+
+    /// Returns the semantic signal when the payload carries exactly one.
+    #[must_use]
+    pub fn single_signal(&self) -> Option<SignalType> {
+        self.semantic_signals().single_signal()
     }
 
     /// Returns true when the payload is empty.
@@ -1007,6 +1029,31 @@ mod tests {
         let records = taken.into_pdata_arrow().expect("pluggable Arrow payload");
         assert_eq!(records.num_items(), 3);
         assert!(records.table(7).is_some());
+    }
+
+    /// Scenario: Encoded OTLP, native OTAP, and single-signal pluggable Arrow
+    /// payloads report their semantic signals.
+    /// Guarantees: Each representation reports a one-signal set and the same
+    /// signal from `single_signal`, so standard telemetry keeps exactly one signal.
+    #[test]
+    fn single_signal_payloads_report_one_semantic_signal() {
+        for (payload, signal) in [
+            (
+                PdataPayload::from(OtlpProtoBytes::ExportMetricsRequest(Bytes::new())),
+                SignalType::Metrics,
+            ),
+            (
+                PdataPayload::from(OtapArrowRecords::Traces(Default::default())),
+                SignalType::Traces,
+            ),
+            (
+                PdataPayload::from_pdata_arrow(pdata_arrow_records(TEST_ARROW_REPRESENTATION)),
+                SignalType::Logs,
+            ),
+        ] {
+            assert_eq!(payload.semantic_signals(), SignalSet::single(signal));
+            assert_eq!(payload.single_signal(), Some(signal));
+        }
     }
 
     /// Scenario: An OTAP-only caller requests native conversion for a pluggable
