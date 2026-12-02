@@ -732,6 +732,19 @@ mod tests {
             .with_decoder(|| Box::new(EmptyArrowDecoder))
             .with_encoder(|| Box::new(EmptyArrowEncoder))];
 
+    const METADATA_ARROW_REPRESENTATION: PdataRepresentation = PdataRepresentation::new(
+        PdataRepresentationId::new("test-arrow-metadata"),
+        RepresentationVersion::new(1, 0),
+    );
+    static METADATA_ARROW_METADATA: ArrowCodecMetadata =
+        ArrowCodecMetadata::new(METADATA_ARROW_REPRESENTATION, &[SignalType::Logs]);
+    static METADATA_ARROW_REGISTRATIONS: [ArrowCodecRegistration; 1] =
+        [ArrowCodecRegistration::new(&METADATA_ARROW_METADATA)
+            .with_decoder(|| Box::new(EmptyArrowDecoder))
+            .with_encoder(|| Box::new(MultiBatchMetadataEncoder))];
+    const ROUND_TRIP_METADATA: &[u8] = b"opaque representation metadata";
+    const ROUND_TRIP_BATCHES: u32 = 13;
+
     struct FailingDecoder;
 
     impl PdataDecoder for FailingDecoder {
@@ -776,6 +789,51 @@ mod tests {
             .map_err(|error| {
                 CodecError::arrow_operation(
                     &TEST_ARROW_REPRESENTATION,
+                    CodecOperation::Encode,
+                    error,
+                )
+            })
+        }
+    }
+
+    struct MultiBatchMetadataEncoder;
+
+    impl PdataArrowEncoder for MultiBatchMetadataEncoder {
+        fn encode(&mut self, records: OtapArrowRecords) -> Result<PdataArrowRecordSet, CodecError> {
+            use arrow::array::{RecordBatch, UInt32Array};
+            use arrow::datatypes::{DataType, Field, Schema};
+            use otel_arrow_dfe_pdata::{PdataArrowTable, PdataSchemaId, SchemaFingerprint};
+
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "value",
+                DataType::UInt32,
+                false,
+            )]));
+            let batches = (0..ROUND_TRIP_BATCHES).map(|value| {
+                RecordBatch::try_new(
+                    schema.clone(),
+                    vec![Arc::new(UInt32Array::from(vec![value]))],
+                )
+                .expect("valid batch")
+            });
+            PdataArrowTable::from_batches(
+                1,
+                PdataSchemaId::new("test.root"),
+                SchemaFingerprint::new([1; 32]),
+                batches,
+            )
+            .and_then(|table| {
+                PdataArrowRecordSet::new(
+                    METADATA_ARROW_REPRESENTATION,
+                    records.signal_type(),
+                    ROUND_TRIP_BATCHES as usize,
+                    [table],
+                )
+            })
+            .and_then(|records| records.with_metadata(Bytes::from_static(ROUND_TRIP_METADATA)))
+            .map_err(|error| {
+                CodecError::arrow_operation(
+                    &METADATA_ARROW_REPRESENTATION,
                     CodecOperation::Encode,
                     error,
                 )
@@ -983,5 +1041,62 @@ mod tests {
             .expect("encode Arrow records");
         assert_eq!(encoded.representation(), &TEST_ARROW_REPRESENTATION);
         assert_eq!(service.test_instance_count().unwrap(), 2);
+    }
+
+    /// Scenario: An Arrow encoder emits a record set with a 13-batch table and opaque
+    /// metadata; it is admitted, wrapped as a pipeline payload, taken, recovered, and
+    /// decoded.
+    /// Guarantees: The codec and payload APIs carry every batch in order and the exact
+    /// metadata unchanged, sharing the original buffers instead of copying them.
+    #[test]
+    fn arrow_codec_and_payload_preserve_batches_and_metadata() {
+        let registry = CodecRegistry::validate_with_arrow(
+            &NO_BYTE_REGISTRATIONS,
+            &METADATA_ARROW_REGISTRATIONS,
+        )
+        .expect("valid Arrow test registry");
+        let service = CodecServiceBuilder::from_registry(Arc::new(registry))
+            .build()
+            .expect("valid Arrow test service");
+
+        let encoded = service
+            .encode_arrow(
+                OtapArrowRecords::Logs(Default::default()),
+                &METADATA_ARROW_REPRESENTATION,
+            )
+            .expect("encode Arrow records");
+        let _ = service
+            .admit_arrow(&encoded)
+            .expect("admit Arrow records with metadata");
+        let metadata_ptr = encoded.metadata().as_ptr();
+        let first_column = encoded.table(1).expect("table").batches()[0]
+            .column(0)
+            .clone();
+
+        let mut payload = crate::PdataPayload::from_pdata_arrow(encoded);
+        let taken = payload.take_payload();
+        let records = taken.into_pdata_arrow().expect("pluggable Arrow payload");
+
+        assert_eq!(records.metadata().as_ref(), ROUND_TRIP_METADATA);
+        assert_eq!(records.metadata().as_ptr(), metadata_ptr);
+        let batches = records.table(1).expect("table").batches();
+        assert_eq!(batches.len(), ROUND_TRIP_BATCHES as usize);
+        assert!(Arc::ptr_eq(batches[0].column(0), &first_column));
+        let values = batches
+            .iter()
+            .map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow::array::UInt32Array>()
+                    .expect("uint32 column")
+                    .value(0)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(values, (0..ROUND_TRIP_BATCHES).collect::<Vec<_>>());
+        let decoded = service
+            .decode_arrow(&records)
+            .expect("decode Arrow records with metadata");
+        assert_eq!(decoded.signal_type(), SignalType::Logs);
     }
 }

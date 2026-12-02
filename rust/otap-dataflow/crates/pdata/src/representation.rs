@@ -6,8 +6,10 @@
 use std::borrow::{Borrow, Cow};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 use arrow::array::RecordBatch;
+use bytes::Bytes;
 use otel_arrow_dfe_config::SignalType;
 
 use crate::otap::memory;
@@ -220,28 +222,58 @@ impl From<[u8; 32]> for SchemaFingerprint {
 }
 
 /// One format-local table in a pluggable Arrow representation.
+///
+/// A table holds one or more record batches in order. All batches share the
+/// table's schema ID and fingerprint and have identical Arrow schemas. The
+/// batches are never concatenated.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PdataArrowTable {
     table_id: u32,
     schema_id: PdataSchemaId,
     schema_fingerprint: SchemaFingerprint,
-    batch: RecordBatch,
+    batches: Vec<RecordBatch>,
 }
 
 impl PdataArrowTable {
-    /// Creates a format-local table while preserving adapter metadata verbatim.
+    /// Creates a single-batch format-local table while preserving adapter
+    /// metadata verbatim.
     pub fn new(
         table_id: u32,
         schema_id: PdataSchemaId,
         schema_fingerprint: SchemaFingerprint,
         batch: RecordBatch,
     ) -> Result<Self, RepresentationError> {
+        Self::from_batches(table_id, schema_id, schema_fingerprint, [batch])
+    }
+
+    /// Creates a format-local table from ordered batches that all have the
+    /// same Arrow schema, including field and schema metadata.
+    pub fn from_batches(
+        table_id: u32,
+        schema_id: PdataSchemaId,
+        schema_fingerprint: SchemaFingerprint,
+        batches: impl IntoIterator<Item = RecordBatch>,
+    ) -> Result<Self, RepresentationError> {
         schema_id.validate()?;
+        let batches: Vec<RecordBatch> = batches.into_iter().collect();
+        let Some(first) = batches.first() else {
+            return Err(RepresentationError::EmptyTable { table_id });
+        };
+        let schema = first.schema_ref();
+        if let Some(batch_index) = batches.iter().position(|batch| {
+            let other = batch.schema_ref();
+            !Arc::ptr_eq(schema, other) && schema != other
+        }) {
+            return Err(RepresentationError::TableSchemaMismatch {
+                table_id,
+                batch_index,
+            });
+        }
         Ok(Self {
             table_id,
             schema_id,
             schema_fingerprint,
-            batch,
+            batches,
         })
     }
 
@@ -263,35 +295,59 @@ impl PdataArrowTable {
         self.schema_fingerprint
     }
 
-    /// Owned Arrow batch.
+    /// Owned Arrow batches in order. Never empty.
     #[must_use]
-    pub const fn batch(&self) -> &RecordBatch {
-        &self.batch
+    pub fn batches(&self) -> &[RecordBatch] {
+        &self.batches
     }
 
-    /// Consumes the table and returns all adapter metadata with the owned batch.
+    /// Returns the batch of a single-batch table, or `None` when the table
+    /// holds several batches.
     #[must_use]
-    pub fn into_parts(self) -> (u32, PdataSchemaId, SchemaFingerprint, RecordBatch) {
+    pub fn single_batch(&self) -> Option<&RecordBatch> {
+        match self.batches.as_slice() {
+            [batch] => Some(batch),
+            _ => None,
+        }
+    }
+
+    /// Consumes the table and returns all adapter metadata with the owned batches.
+    #[must_use]
+    pub fn into_parts(self) -> (u32, PdataSchemaId, SchemaFingerprint, Vec<RecordBatch>) {
         (
             self.table_id,
             self.schema_id,
             self.schema_fingerprint,
-            self.batch,
+            self.batches,
         )
     }
 }
 
 /// A named, versioned set of format-local Arrow tables.
+///
+/// A record set may also carry opaque representation metadata. Its meaning is
+/// defined by the representation contract; this type stores and carries it
+/// without interpreting it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PdataArrowRecordSet {
     representation: PdataRepresentation,
     signal: SignalType,
     root_items: usize,
     tables: BTreeMap<u32, PdataArrowTable>,
+    metadata: Bytes,
 }
 
 impl PdataArrowRecordSet {
-    /// Creates a validated pluggable Arrow record set.
+    /// Maximum size of the opaque representation metadata, in bytes.
+    ///
+    /// 16 KiB keeps the metadata well inside the 64 KiB per-bundle metadata
+    /// bound of durable storage, leaving room for a storage manifest beside it.
+    pub const MAX_METADATA_BYTES: usize = 16 * 1024;
+
+    /// Creates a validated pluggable Arrow record set without metadata.
+    ///
+    /// `root_items` is the format-defined item count across all tables and
+    /// all of their batches.
     pub fn new(
         representation: PdataRepresentation,
         signal: SignalType,
@@ -313,7 +369,27 @@ impl PdataArrowRecordSet {
             signal,
             root_items,
             tables: table_map,
+            metadata: Bytes::new(),
         })
+    }
+
+    /// Attaches opaque representation metadata, replacing any existing value.
+    /// Empty metadata means none.
+    pub fn with_metadata(mut self, metadata: Bytes) -> Result<Self, RepresentationError> {
+        if metadata.len() > Self::MAX_METADATA_BYTES {
+            return Err(RepresentationError::MetadataTooLarge {
+                actual: metadata.len(),
+                max: Self::MAX_METADATA_BYTES,
+            });
+        }
+        self.metadata = metadata;
+        Ok(self)
+    }
+
+    /// Opaque representation metadata. Empty when the record set has none.
+    #[must_use]
+    pub const fn metadata(&self) -> &Bytes {
+        &self.metadata
     }
 
     /// Stable representation identity and version.
@@ -352,21 +428,35 @@ impl PdataArrowRecordSet {
         self.tables.values()
     }
 
-    /// Consumes the record set and returns its identity, accounting, and tables.
+    /// Consumes the record set and returns its identity, accounting, tables,
+    /// and metadata.
     #[must_use]
-    pub fn into_parts(self) -> (PdataRepresentation, SignalType, usize, Vec<PdataArrowTable>) {
+    pub fn into_parts(
+        self,
+    ) -> (
+        PdataRepresentation,
+        SignalType,
+        usize,
+        Vec<PdataArrowTable>,
+        Bytes,
+    ) {
         (
             self.representation,
             self.signal,
             self.root_items,
             self.tables.into_values().collect(),
+            self.metadata,
         )
     }
 
-    /// Logical Arrow bytes across all tables.
+    fn batches(&self) -> impl Iterator<Item = &RecordBatch> {
+        self.tables.values().flat_map(PdataArrowTable::batches)
+    }
+
+    /// Logical Arrow bytes across all batches of all tables.
     pub fn logical_arrow_bytes(&self) -> crate::error::Result<usize> {
-        self.tables.values().try_fold(0usize, |total, table| {
-            let batch_bytes = memory::record_batch_logical_bytes(table.batch())
+        self.batches().try_fold(0usize, |total, batch| {
+            let batch_bytes = memory::record_batch_logical_bytes(batch)
                 .map_err(|source| crate::error::Error::LogicalArrowSize { source })?;
             total
                 .checked_add(batch_bytes)
@@ -378,14 +468,16 @@ impl PdataArrowRecordSet {
         })
     }
 
-    /// Deduplicated retained Arrow buffer capacity across all tables.
+    /// Deduplicated retained Arrow buffer capacity across all batches of all
+    /// tables, plus the metadata length.
     #[must_use]
     pub fn retained_memory_bytes(&self) -> usize {
         let mut seen = memory::CountedAllocations::default();
-        self.tables
-            .values()
-            .map(|table| memory::record_batch_pinned_bytes(table.batch(), &mut seen))
-            .sum()
+        let arrow_bytes: usize = self
+            .batches()
+            .map(|batch| memory::record_batch_pinned_bytes(batch, &mut seen))
+            .sum();
+        arrow_bytes.saturating_add(self.metadata.len())
     }
 
     pub(crate) fn take_payload(&mut self) -> Self {
@@ -394,6 +486,7 @@ impl PdataArrowRecordSet {
             signal: self.signal,
             root_items: std::mem::take(&mut self.root_items),
             tables: std::mem::take(&mut self.tables),
+            metadata: std::mem::take(&mut self.metadata),
         }
     }
 }
@@ -420,6 +513,30 @@ pub enum RepresentationError {
     DuplicateTableId {
         /// Duplicate format-local table ID.
         table_id: u32,
+    },
+    /// A table was created without any record batches.
+    #[error("pdata Arrow table {table_id} must contain at least one record batch")]
+    EmptyTable {
+        /// Format-local table ID.
+        table_id: u32,
+    },
+    /// A table batch has a different Arrow schema than the table's first batch.
+    #[error(
+        "pdata Arrow table {table_id} batch {batch_index} has a different Arrow schema than batch 0"
+    )]
+    TableSchemaMismatch {
+        /// Format-local table ID.
+        table_id: u32,
+        /// Zero-based index of the first mismatching batch.
+        batch_index: usize,
+    },
+    /// The opaque representation metadata exceeds its size bound.
+    #[error("pdata representation metadata is {actual} bytes; the maximum is {max}")]
+    MetadataTooLarge {
+        /// Metadata length in bytes.
+        actual: usize,
+        /// Maximum supported length in bytes.
+        max: usize,
     },
 }
 
@@ -495,8 +612,8 @@ mod tests {
         .expect("valid representation");
         let cloned = records.clone();
 
-        let original_column = records.table(7).expect("table").batch().column(0);
-        let cloned_column = cloned.table(7).expect("table").batch().column(0);
+        let original_column = records.table(7).expect("table").batches()[0].column(0);
+        let cloned_column = cloned.table(7).expect("table").batches()[0].column(0);
         assert!(Arc::ptr_eq(original_column, cloned_column));
 
         let original_values = original_column
@@ -533,5 +650,196 @@ mod tests {
             result.expect_err("duplicate table ID must fail"),
             RepresentationError::DuplicateTableId { table_id: 7 }
         );
+    }
+
+    fn representation() -> PdataRepresentation {
+        PdataRepresentation::new(
+            PdataRepresentationId::new("example.logs"),
+            RepresentationVersion::new(1, 0),
+        )
+    }
+
+    fn multi_batch_table(table_id: u32, batch_count: u32) -> PdataArrowTable {
+        PdataArrowTable::from_batches(
+            table_id,
+            PdataSchemaId::new("example.logs.root"),
+            SchemaFingerprint::new([1; 32]),
+            (0..batch_count).map(|index| batch(vec![index; index as usize + 1])),
+        )
+        .expect("valid multi-batch table")
+    }
+
+    /// Scenario: A table is built from 13 batches with different row counts.
+    /// Guarantees: The table keeps every batch in input order without concatenating
+    /// them, and a multi-batch table reports no single batch.
+    #[test]
+    fn multi_batch_table_preserves_batch_order() {
+        let table = multi_batch_table(7, 13);
+
+        let row_counts = table
+            .batches()
+            .iter()
+            .map(RecordBatch::num_rows)
+            .collect::<Vec<_>>();
+        assert_eq!(row_counts, (1..=13).collect::<Vec<_>>());
+        assert!(table.single_batch().is_none());
+        assert!(multi_batch_table(1, 1).single_batch().is_some());
+    }
+
+    /// Scenario: A table is built from an empty batch sequence.
+    /// Guarantees: Construction fails with a typed error naming the table.
+    #[test]
+    fn rejects_table_without_batches() {
+        let result = PdataArrowTable::from_batches(
+            9,
+            PdataSchemaId::new("example.logs.root"),
+            SchemaFingerprint::new([1; 32]),
+            [],
+        );
+
+        assert_eq!(
+            result.expect_err("empty table must fail"),
+            RepresentationError::EmptyTable { table_id: 9 }
+        );
+    }
+
+    /// Scenario: One batch in a table differs from the first batch only by field
+    /// name, and another only by schema metadata.
+    /// Guarantees: Each mismatch fails with the table ID and the index of the
+    /// first mismatching batch, so schemas must be strictly equal.
+    #[test]
+    fn rejects_batches_with_different_schemas() {
+        let renamed = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "other",
+                DataType::UInt32,
+                false,
+            )])),
+            vec![Arc::new(UInt32Array::from(vec![1])) as ArrayRef],
+        )
+        .expect("valid renamed batch");
+        let with_metadata = RecordBatch::try_new(
+            Arc::new(
+                Schema::new(vec![Field::new("value", DataType::UInt32, false)]).with_metadata(
+                    [("producer".to_owned(), "example".to_owned())]
+                        .into_iter()
+                        .collect(),
+                ),
+            ),
+            vec![Arc::new(UInt32Array::from(vec![1])) as ArrayRef],
+        )
+        .expect("valid batch with schema metadata");
+
+        for (mismatch, batch_index) in [(renamed, 2), (with_metadata, 1)] {
+            let mut batches = vec![batch(vec![1]); batch_index];
+            batches.push(mismatch);
+            let result = PdataArrowTable::from_batches(
+                4,
+                PdataSchemaId::new("example.logs.root"),
+                SchemaFingerprint::new([1; 32]),
+                batches,
+            );
+            assert_eq!(
+                result.expect_err("schema mismatch must fail"),
+                RepresentationError::TableSchemaMismatch {
+                    table_id: 4,
+                    batch_index
+                }
+            );
+        }
+    }
+
+    /// Scenario: Metadata exactly at the 16 KiB bound and one byte over it is
+    /// attached to a record set.
+    /// Guarantees: The bound is inclusive, and oversized metadata fails with the
+    /// actual and maximum lengths.
+    #[test]
+    fn metadata_is_bounded_at_16_kib() {
+        let records = || {
+            PdataArrowRecordSet::new(representation(), SignalType::Logs, 0, [])
+                .expect("valid record set")
+        };
+
+        let at_bound = Bytes::from(vec![7; 16 * 1024]);
+        let records_at_bound = records()
+            .with_metadata(at_bound.clone())
+            .expect("metadata at the bound");
+        assert_eq!(records_at_bound.metadata(), &at_bound);
+
+        let result = records().with_metadata(Bytes::from(vec![7; 16 * 1024 + 1]));
+        assert_eq!(
+            result.expect_err("oversized metadata must fail"),
+            RepresentationError::MetadataTooLarge {
+                actual: 16 * 1024 + 1,
+                max: 16 * 1024
+            }
+        );
+    }
+
+    /// Scenario: A record set holds a multi-batch table, a single-batch table,
+    /// and metadata.
+    /// Guarantees: Logical bytes sum every batch of every table, and retained
+    /// memory sums every batch's buffers plus the metadata length.
+    #[test]
+    fn accounting_sums_all_batches_and_metadata() {
+        let tables = [multi_batch_table(1, 3), table(2, "example.logs.other", 2)];
+        let batches = tables
+            .iter()
+            .flat_map(PdataArrowTable::batches)
+            .cloned()
+            .collect::<Vec<_>>();
+        let metadata = Bytes::from_static(b"bundle header");
+        let records = PdataArrowRecordSet::new(representation(), SignalType::Logs, 4, tables)
+            .expect("valid record set")
+            .with_metadata(metadata.clone())
+            .expect("valid metadata");
+
+        let mut logical = 0;
+        let mut seen = memory::CountedAllocations::default();
+        let mut retained = 0;
+        for batch in &batches {
+            logical += memory::record_batch_logical_bytes(batch).expect("logical bytes");
+            retained += memory::record_batch_pinned_bytes(batch, &mut seen);
+        }
+        assert_eq!(batches.len(), 4);
+        assert_eq!(
+            records.logical_arrow_bytes().expect("logical bytes"),
+            logical
+        );
+        assert_eq!(records.retained_memory_bytes(), retained + metadata.len());
+        assert_eq!(records.num_items(), 4);
+    }
+
+    /// Scenario: A record set with a multi-batch table and metadata is cloned,
+    /// then its payload is taken.
+    /// Guarantees: Every batch and the metadata share their buffers with the
+    /// original instead of being copied, and taking the payload moves them all.
+    #[test]
+    fn clone_and_take_share_batches_and_metadata() {
+        let mut records = PdataArrowRecordSet::new(
+            representation(),
+            SignalType::Logs,
+            3,
+            [multi_batch_table(7, 13)],
+        )
+        .expect("valid record set")
+        .with_metadata(Bytes::from(vec![5; 64]))
+        .expect("valid metadata");
+        let cloned = records.clone();
+
+        let original = records.table(7).expect("table").batches();
+        let copy = cloned.table(7).expect("table").batches();
+        for (original, copy) in original.iter().zip(copy) {
+            assert!(Arc::ptr_eq(original.column(0), copy.column(0)));
+        }
+        assert_eq!(records.metadata().as_ptr(), cloned.metadata().as_ptr());
+
+        let taken = records.take_payload();
+        assert_eq!(taken, cloned);
+        assert!(records.metadata().is_empty());
+        assert_eq!(records.tables().len(), 0);
+        let (_, _, _, tables, metadata) = taken.into_parts();
+        assert_eq!(tables[0].batches().len(), 13);
+        assert_eq!(metadata.as_ptr(), cloned.metadata().as_ptr());
     }
 }

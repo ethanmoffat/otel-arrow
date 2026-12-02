@@ -22,7 +22,9 @@ before they are stored. It declares a pass-through wiring contract, so it can
 sit between a pluggable Arrow receiver and a pluggable Arrow exporter. A
 pluggable record set is replayed with its exact representation identity and
 version, signal, root item count, table IDs, schema IDs, schema fingerprints,
-and Arrow batches.
+and Arrow batches. Record sets with a multi-batch table or with representation
+metadata cannot be persisted yet and are permanently NACKed (see
+[Limits](#limits)).
 
 ## Getting Started
 
@@ -331,7 +333,7 @@ resolved.
 | `durable_buffer.data_dir.fenced` | `error` | Another instance took over this core's storage directory; incoming data is NACKed from then on. Logged once. |
 | `durable_buffer.ingest.*` | `warn`, `error` | Storage backpressure and ingest failures. |
 | `durable_buffer.otlp.*` | `error` | OTLP adapter and conversion failures. |
-| `durable_buffer.representation.unsupported` | `error` | A pluggable Arrow record set exceeds the Quiver persistence limits and is permanently NACKed. |
+| `durable_buffer.representation.unsupported` | `error` | A pluggable Arrow record set exceeds the Quiver persistence limits or has a multi-batch table or representation metadata, and is permanently NACKed. |
 | `durable_buffer.flush.failed` | `warn` | Segment flush failure during timer processing. |
 | `durable_buffer.maintenance.failed` | `warn` | Durable storage maintenance failure during timer processing. |
 | `durable_buffer.drain.*` | `debug`, `error` | Drain loop budget, capacity, backpressure, and poll-failure states. |
@@ -380,6 +382,10 @@ See [telemetry.md](telemetry.md) for maintenance notes and the expanded event in
   representation manifest (identity plus table and schema IDs) at most 64 KiB.
   Larger record sets are permanently NACKed because they can never be
   persisted.
+- Pluggable Arrow record sets with a table of more than one record batch, or
+  with representation metadata, are permanently NACKed until a manifest
+  version that stores them exists. The processor accepts any representation
+  when the pipeline is built, so this rejection happens at runtime.
 - The pluggable Arrow manifest is stored as Quiver bundle metadata. Releases
   without bundle metadata support stop WAL replay at the first bundle that
   carries metadata and drop the metadata from finalized segments, so they

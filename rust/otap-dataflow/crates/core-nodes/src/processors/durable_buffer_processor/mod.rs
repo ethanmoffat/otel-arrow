@@ -1437,8 +1437,9 @@ impl DurableBuffer {
                         (context, result, payload, item_count)
                     }
                     Err((error, records)) => {
-                        // The record set exceeds what Quiver can persist; retrying
-                        // the same payload can never succeed.
+                        // The record set exceeds what Quiver can persist or has
+                        // content the manifest cannot represent; retrying the same
+                        // payload can never succeed.
                         self.metrics
                             .ingest_for(IngestFailure::Error)
                             .failures
@@ -3083,6 +3084,77 @@ mod tests {
                 assert!(ctx.drain_pdata().await.is_empty());
             })
             .validate(|_| async {});
+    }
+
+    /// Scenario: A pluggable Arrow record set with a two-batch table, and one that
+    /// carries representation metadata, are each sent through the durable buffer.
+    /// Guarantees: Because durable storage cannot keep either yet, the sender gets
+    /// a permanent NACK that returns the original record set, and nothing is
+    /// forwarded downstream.
+    #[test]
+    fn pluggable_arrow_payload_with_unpersistable_content_is_permanently_nacked() {
+        use otel_arrow_dfe_engine::control::{
+            PipelineCompletionMsg, pipeline_completion_msg_channel,
+        };
+        use otel_arrow_dfe_engine::testing::processor::TestRuntime;
+        use otel_arrow_dfe_otap::testing::TestCallData;
+        use otel_arrow_dfe_pdata::{PdataArrowRecordSet, PdataArrowTable};
+
+        let (representation, signal, root_items, tables, _) =
+            pluggable_test_records(1).into_parts();
+        let (table_id, schema_id, fingerprint, mut batches) =
+            tables.into_iter().next().expect("one table").into_parts();
+        batches.push(batches[0].clone());
+        let multi_batch = PdataArrowTable::from_batches(table_id, schema_id, fingerprint, batches)
+            .expect("multi-batch table");
+        let multi_batch_records =
+            PdataArrowRecordSet::new(representation, signal, root_items, [multi_batch])
+                .expect("record set");
+        let metadata_records = pluggable_test_records(1)
+            .with_metadata(bytes::Bytes::from_static(b"header"))
+            .expect("metadata");
+
+        for records in [multi_batch_records, metadata_records] {
+            let rt = TestRuntime::new();
+            let temp_dir = tempfile::tempdir().expect("tempdir");
+            let processor = create_test_durable_buffer(
+                &rt,
+                "durable-buffer-pluggable-unsupported",
+                temp_dir.path(),
+            );
+
+            rt.set_processor(processor)
+                .run_test(move |mut ctx| async move {
+                    let (pipeline_completion_tx, mut pipeline_completion_rx) =
+                        pipeline_completion_msg_channel(10);
+                    ctx.set_pipeline_completion_sender(pipeline_completion_tx);
+
+                    let input =
+                        OtapPdata::new_default(OtapPayload::from_pdata_arrow(records.clone()))
+                            .test_subscribe_to(
+                                Interests::ACKS | Interests::NACKS,
+                                TestCallData::new_with(0, 0).into(),
+                                1,
+                            );
+                    ctx.process(Message::PData(input))
+                        .await
+                        .expect("process input");
+
+                    let Ok(PipelineCompletionMsg::DeliverNack { nack }) =
+                        pipeline_completion_rx.try_recv()
+                    else {
+                        panic!("expected a NACK for unpersistable content");
+                    };
+                    assert!(nack.permanent);
+                    assert_eq!(nack.refused.payload_ref().pdata_arrow_ref(), Some(&records));
+
+                    ctx.process(Message::Control(NodeControlMsg::TimerTick {}))
+                        .await
+                        .expect("process timer tick");
+                    assert!(ctx.drain_pdata().await.is_empty());
+                })
+                .validate(|_| async {});
+        }
     }
 
     #[test]

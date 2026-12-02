@@ -43,6 +43,11 @@
 //! the root item count, and each table's ID, schema ID, and schema
 //! fingerprint, so the original record set can be rebuilt exactly.
 //!
+//! The manifest stores one batch per table and no representation metadata.
+//! Record sets with a multi-batch table or with metadata are rejected with
+//! [`BundleConversionError::UnsupportedPluggableContent`] until a manifest
+//! version that persists them exists.
+//!
 //! Note: Slots identify payload *types*, not schemas. Within each slot, Quiver
 //! supports many different schemas via `(slot_id, schema_fingerprint)` pairs
 //! that create distinct "streams" (up to 100,000 per segment).
@@ -848,11 +853,18 @@ impl PdataArrowBundleAdapter {
     /// # Errors
     ///
     /// Returns the original record set with the error when it exceeds the
-    /// table count or manifest size Quiver can persist, so the caller can NACK
-    /// without cloning.
+    /// table count or manifest size Quiver can persist, or carries content the
+    /// manifest cannot represent, so the caller can NACK without cloning.
     pub fn new(
         records: Box<PdataArrowRecordSet>,
     ) -> Result<Self, (BundleConversionError, Box<PdataArrowRecordSet>)> {
+        if let Some(content) = unsupported_pluggable_content(&records) {
+            let error = BundleConversionError::UnsupportedPluggableContent {
+                representation: records.representation().clone(),
+                content,
+            };
+            return Err((error, records));
+        }
         let table_count = records.tables().len();
         if table_count > MAX_PLUGGABLE_TABLES {
             let error = BundleConversionError::PersistenceLimitExceeded {
@@ -938,7 +950,7 @@ impl RecordBundle for PdataArrowBundleAdapter {
         let table = self.records.table(self.table_ids[index])?;
         Some(PayloadRef {
             schema_fingerprint: *table.schema_fingerprint().as_bytes(),
-            batch: table.batch(),
+            batch: table.single_batch()?,
         })
     }
 
@@ -1009,6 +1021,66 @@ pub enum BundleConversionError {
     /// match the bundle payloads.
     #[error("invalid pluggable Arrow bundle manifest: {0}")]
     InvalidPluggableManifest(String),
+    /// A pluggable record set carries content the persistence manifest cannot
+    /// represent yet.
+    #[error("pdata representation `{representation}` cannot be persisted: {content}")]
+    UnsupportedPluggableContent {
+        /// Representation that cannot be persisted.
+        representation: PdataRepresentation,
+        /// Content the manifest cannot represent.
+        content: UnsupportedPluggableContent,
+    },
+}
+
+/// Pluggable record set content that the current persistence manifest cannot
+/// represent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsupportedPluggableContent {
+    /// A table holds more than one record batch.
+    MultiBatchTable {
+        /// Format-local table ID.
+        table_id: u32,
+        /// Number of batches in the table.
+        batches: usize,
+    },
+    /// The record set carries opaque representation metadata.
+    Metadata {
+        /// Metadata length in bytes.
+        bytes: usize,
+    },
+}
+
+impl std::fmt::Display for UnsupportedPluggableContent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MultiBatchTable { table_id, batches } => write!(
+                formatter,
+                "table {table_id} has {batches} record batches; durable storage keeps one batch per table"
+            ),
+            Self::Metadata { bytes } => write!(
+                formatter,
+                "the record set carries {bytes} bytes of representation metadata, which durable storage does not keep"
+            ),
+        }
+    }
+}
+
+/// Returns the first record set content the persistence manifest cannot represent.
+fn unsupported_pluggable_content(
+    records: &PdataArrowRecordSet,
+) -> Option<UnsupportedPluggableContent> {
+    if !records.metadata().is_empty() {
+        return Some(UnsupportedPluggableContent::Metadata {
+            bytes: records.metadata().len(),
+        });
+    }
+    records
+        .tables()
+        .find(|table| table.single_batch().is_none())
+        .map(|table| UnsupportedPluggableContent::MultiBatchTable {
+            table_id: table.table_id(),
+            batches: table.batches().len(),
+        })
 }
 
 /// Limits on pluggable Arrow record sets persisted through Quiver.
@@ -1352,6 +1424,60 @@ mod tests {
             }
         ));
         assert_eq!(*returned, records);
+    }
+
+    /// Scenario: A record set whose second table holds two batches, and a record
+    /// set that carries representation metadata, are persisted.
+    /// Guarantees: The adapter rejects each with a typed unsupported-content
+    /// error and hands back the untouched record set, instead of storing only
+    /// the first batch or silently dropping the metadata.
+    #[test]
+    fn pluggable_record_set_with_unpersistable_content_is_rejected() {
+        let first = pluggable_table(1, "example.logs.root", &[1]);
+        let (_, _, _, mut batches) = pluggable_table(2, "example.logs.child", &[2]).into_parts();
+        batches.push(batches[0].clone());
+        let multi_batch = PdataArrowTable::from_batches(
+            2,
+            PdataSchemaId::new("example.logs.child"),
+            SchemaFingerprint::new([2; 32]),
+            batches,
+        )
+        .expect("multi-batch table");
+        let multi_batch_records = PdataArrowRecordSet::new(
+            pluggable_representation(),
+            SignalType::Logs,
+            1,
+            [first, multi_batch],
+        )
+        .expect("record set");
+        let metadata_records = pluggable_records(SignalType::Logs, 1)
+            .with_metadata(bytes::Bytes::from_static(b"header"))
+            .expect("metadata");
+
+        for (records, expected) in [
+            (
+                multi_batch_records,
+                UnsupportedPluggableContent::MultiBatchTable {
+                    table_id: 2,
+                    batches: 2,
+                },
+            ),
+            (
+                metadata_records,
+                UnsupportedPluggableContent::Metadata { bytes: 6 },
+            ),
+        ] {
+            let Err((error, returned)) = PdataArrowBundleAdapter::new(Box::new(records.clone()))
+            else {
+                panic!("expected unsupported-content rejection for {expected:?}");
+            };
+            assert!(matches!(
+                error,
+                BundleConversionError::UnsupportedPluggableContent { content, .. }
+                    if content == expected
+            ));
+            assert_eq!(*returned, records);
+        }
     }
 
     /// Scenario: A record set whose schema ID makes the manifest exceed Quiver's

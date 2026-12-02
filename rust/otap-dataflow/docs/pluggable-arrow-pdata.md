@@ -10,23 +10,45 @@ Flight server, a Delta exporter, or mixed-signal envelopes.
 
 ## In-memory representation
 
-`PdataArrowRecordSet` owns a named and versioned set of Arrow `RecordBatch`
-values. Each table preserves:
+`PdataArrowRecordSet` owns a named and versioned set of Arrow tables. Each
+table preserves:
 
 - a format-local `u32` table ID;
 - an adapter-defined schema ID;
 - the exact 256-bit schema fingerprint supplied by the adapter; and
-- the owned `RecordBatch`.
+- one or more owned `RecordBatch` values, in order.
+
+All batches of one table share its schema ID and fingerprint and must have
+exactly the same Arrow schema, including field and schema metadata.
+`PdataArrowTable::from_batches` rejects a table with no batches
+(`RepresentationError::EmptyTable`) or with a batch whose schema differs from
+the first (`RepresentationError::TableSchemaMismatch`, naming the table and
+batch index). Batches are never concatenated, and there is no limit on how many
+a table holds in memory. `PdataArrowTable::new` is a shorthand for a
+single-batch table.
+
+A record set can also carry opaque representation metadata, attached with
+`PdataArrowRecordSet::with_metadata` and read with `metadata()`. The
+representation contract defines its meaning; the carrier stores it as `Bytes`
+and never interprets it. Empty metadata means none. The metadata is bounded at
+16 KiB (`PdataArrowRecordSet::MAX_METADATA_BYTES`); larger values fail with
+`RepresentationError::MetadataTooLarge`. Do not encode bundle identity or
+routing information in schema IDs, fingerprints, or Arrow schema metadata.
 
 The carrier does not depend on OTAP protobuf payload enums or an
 application-specific protocol crate. The representation adapter defines the
-meaning of table IDs, schema IDs, root-item counts, and table relationships.
+meaning of table IDs, schema IDs, root-item counts, metadata, and table
+relationships. The root-item count covers every batch of every table. Logical
+Arrow size sums every batch, and retained memory sums every batch's buffers
+plus the metadata length.
 
-Cloning the carrier clones Arrow's reference-counted schema and array handles.
-It does not copy array buffers. This makes the carrier suitable for ordinary
-bounded DFE channels and fan-out while preserving the existing ownership model.
+Cloning the carrier clones Arrow's reference-counted schema and array handles
+and the metadata's reference-counted buffer. It does not copy array buffers or
+metadata bytes. This makes the carrier suitable for ordinary bounded DFE
+channels and fan-out while preserving the existing ownership model.
 
 ```rust,ignore
+use bytes::Bytes;
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_pdata::{
     PdataArrowRecordSet, PdataArrowTable, PdataRepresentation,
@@ -38,18 +60,19 @@ let representation = PdataRepresentation::new(
     PdataRepresentationId::new("example.logs"),
     RepresentationVersion::new(1, 0),
 );
-let table = PdataArrowTable::new(
+let table = PdataArrowTable::from_batches(
     7,
     PdataSchemaId::new("example.logs.root"),
     SchemaFingerprint::new(adapter_fingerprint),
-    record_batch,
+    record_batches,
 )?;
 let records = PdataArrowRecordSet::new(
     representation,
     SignalType::Logs,
     root_item_count,
     [table],
-)?;
+)?
+.with_metadata(Bytes::from(encoded_metadata))?;
 ```
 
 `PdataPayload` (exported from `otel-arrow-dfe-pdata-codec`, with `OtapPayload`
@@ -179,6 +202,14 @@ Quiver and replays them unchanged:
 - Record sets that exceed the table-count or manifest-size limit are rejected
   with `BundleConversionError::PersistenceLimitExceeded` and permanently NACKed
   with the original payload.
+- The manifest stores one batch per table and no representation metadata.
+  Record sets with a multi-batch table or with metadata are rejected with
+  `BundleConversionError::UnsupportedPluggableContent` and permanently NACKed
+  with the original payload until a manifest version that persists them
+  exists. Because the processor declares a pass-through wiring contract, this
+  happens at runtime when such a record set arrives, not when the pipeline is
+  built. In-memory support for multi-batch tables and metadata does not imply
+  durable storage or replay support.
 
 The processor declares `PdataWiringContract::PASSTHROUGH`, so a topology such
 as pluggable receiver -> `processor:durable_buffer` -> pluggable exporter

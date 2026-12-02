@@ -1398,7 +1398,8 @@ mod tests {
         records
             .table(7)
             .expect("table")
-            .batch()
+            .single_batch()
+            .expect("single batch")
             .columns()
             .first()
             .expect("column")
