@@ -35,6 +35,9 @@ use crate::pipeline_ctrl::{
 };
 use crate::processor::FlowMetricHook;
 use crate::readiness::ReadinessProbeError;
+use crate::representation_metrics::{
+    NodeRepresentationPlan, RepresentationFlowMetrics, RepresentationNodeMetrics,
+};
 use crate::runtime::build_local_runtime;
 use crate::runtime_services::PipelineRuntimeServices;
 use crate::terminal_state::{TerminalMetricsDeadline, TerminalState};
@@ -231,6 +234,30 @@ fn make_node_metric_handles(
     } else {
         Vec::new()
     };
+    // Mirror the signal-attributed families above for content without a signal.
+    let input_key = telemetry_handle
+        .as_ref()
+        .and_then(NodeTelemetryHandle::input_channel_key)
+        .filter(|_| has_input);
+    let output_keys: Vec<_> = telemetry_handle
+        .as_ref()
+        .filter(|_| has_outputs)
+        .map(|h| {
+            let mut keys = h.output_channel_keys();
+            keys.sort_by(|a, b| a.0.cmp(&b.0));
+            keys.into_iter().map(|(_, key)| key).collect()
+        })
+        .unwrap_or_default();
+    let plan = NodeRepresentationPlan {
+        input: input_key,
+        outputs: &output_keys,
+        input_counts: input_metrics_enabled || item_counts_enabled || size_enabled,
+        input_completion: completion_duration_enabled,
+        output_counts: output_metrics_enabled || item_counts_enabled || size_enabled,
+        output_completion: completion_duration_enabled && !has_input,
+    };
+    let representations =
+        RepresentationNodeMetrics::register(pipeline_context, telemetry_handle.as_ref(), &plan);
     NodeMetricHandles {
         registry: pipeline_context.metrics_registry(),
         input,
@@ -242,6 +269,7 @@ fn make_node_metric_handles(
         output_items,
         output_size,
         completion_emission,
+        representations,
     }
 }
 
@@ -779,6 +807,20 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
                     .end_nodes
                     .get(&node_id.index)
                     .and_then(|&id| flow_metric_state.output_size_metrics[id].take());
+            let flow_representation_metrics = {
+                let start = flow_metric_state.start_nodes.get(&node_id.index).copied();
+                let end = flow_metric_state.end_nodes.get(&node_id.index).copied();
+                let sets = &mut flow_metric_state.representation_sets;
+                let input = start.and_then(|id| sets.get_mut(id)?.input.take());
+                let output = end.and_then(|id| sets.get_mut(id)?.output.take());
+                let duration = end.and_then(|id| sets.get_mut(id)?.duration.take());
+                RepresentationFlowMetrics::for_node(
+                    pipeline_context.representation_metrics(),
+                    input,
+                    output,
+                    duration,
+                )
+            };
             // Register per-node drop decision metric set when this
             // processor declares the drop capability and lies within a
             // flow that enables dropped. Each decision node gets its own
@@ -814,6 +856,7 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
                         flow_output_message_metric,
                         flow_output_size_metric,
                         flow_dropped_items_metric,
+                        flow_representation_metrics,
                         flow_active,
                         flow_needs_timing,
                         processor_terminal_metrics_deadline.clone(),
@@ -1459,7 +1502,10 @@ mod tests {
         assert!(handles.output_completion.is_empty());
         assert_eq!(handles.output_items.len(), 1);
         assert_eq!(handles.output_size.len(), 1);
-        assert_eq!(registry.metric_set_count(), 5);
+        // Five signal-attributed sets, plus input, input completion, and
+        // output sets for the `other` representation bucket.
+        assert_eq!(handles.representations.len(), 1);
+        assert_eq!(registry.metric_set_count(), 8);
     }
 
     /// Scenario: a pipeline has pending terminal metrics when telemetry cleanup starts.

@@ -17,6 +17,7 @@ use crate::listener_group::ListenerGroupSnapshot;
 use crate::memory_limiter::MemoryPressureState;
 use crate::node::NodeId as EngineNodeId;
 use crate::pdata_context::{CompiledContextBindings, NodeBindings};
+use crate::representation_metrics::RepresentationMetricRegistry;
 use data_encoding::BASE32_NOPAD;
 use otel_arrow_dfe_config::node::NodeKind;
 use otel_arrow_dfe_config::pipeline::telemetry::TelemetryAttribute;
@@ -151,6 +152,9 @@ pub struct PipelineContext {
     compiled_context_bindings: Arc<CompiledContextBindings>,
     /// Selected immutable codec metadata for node construction, never mutable codec state.
     codec_registry: Option<Arc<otel_arrow_dfe_pdata_codec::CodecRegistry>>,
+    /// Representation buckets for metrics of content without a semantic signal,
+    /// derived from the codec registry when it is selected.
+    representation_metrics: RepresentationMetricRegistry,
 }
 
 /// Registrar that binds generated metric-set registration to an existing entity.
@@ -373,6 +377,7 @@ impl PipelineContext {
             listener_group_snapshot: Arc::new(ListenerGroupSnapshot::empty()),
             compiled_context_bindings: Arc::new(CompiledContextBindings::empty()),
             codec_registry: None,
+            representation_metrics: RepresentationMetricRegistry::default(),
         }
     }
 
@@ -493,7 +498,16 @@ impl PipelineContext {
         &mut self,
         registry: Arc<otel_arrow_dfe_pdata_codec::CodecRegistry>,
     ) {
+        self.representation_metrics = RepresentationMetricRegistry::from_codec_registry(&registry);
         self.codec_registry = Some(registry);
+    }
+
+    /// Representation buckets for metrics of content without a semantic signal.
+    ///
+    /// Contexts without a selected codec registry have only the `other` bucket.
+    #[must_use]
+    pub fn representation_metrics(&self) -> RepresentationMetricRegistry {
+        self.representation_metrics.clone()
     }
 
     /// Immutable codec selection for startup plans. Standalone contexts use distribution defaults.
@@ -885,6 +899,7 @@ impl PipelineContext {
             listener_group_snapshot: Arc::clone(&self.listener_group_snapshot),
             compiled_context_bindings: self.compiled_context_bindings.clone(),
             codec_registry: self.codec_registry.clone(),
+            representation_metrics: self.representation_metrics.clone(),
         }
     }
 }

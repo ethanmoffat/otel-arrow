@@ -99,6 +99,11 @@ outcomes at their node-defined boundaries instead. The metric-set entity
 attributes identify the pipeline and node, so group by those attributes when
 comparing nodes.
 
+Pluggable Arrow content without a semantic signal has no `signal` value. The
+engine counts it on separate entities that add a `pdata.representation` scope
+attribute and have no `signal` data-point attribute. See
+[Representation-attributed metrics](pluggable-arrow-pdata.md#representation-attributed-metrics).
+
 ### Enable Optional Measurements
 
 > [!WARNING]
@@ -247,7 +252,10 @@ select `scope_name: flow.compute` with
 rename or route only transformation-flow metrics.
 
 The metrics have a bounded `signal` data-point attribute with values `logs`,
-`metrics`, and `traces`. They intentionally do not have an `outcome` attribute.
+`metrics`, and `traces`. Content without a semantic signal is counted on
+separate entities with a `pdata.representation` scope attribute instead, as
+for node metrics; `flow.dropped.items` does not count it. The metrics
+intentionally do not have an `outcome` attribute.
 Flow metrics are recorded while a PData batch moves forward through the
 processor range, before its terminal ACK/NACK outcome is known. They describe
 range traversal and decision-node drops, independently of the eventual node

@@ -25,6 +25,7 @@ use otel_arrow_dfe_engine::control::{
     RuntimeControlMsg, pipeline_completion_msg_channel, runtime_ctrl_msg_channel,
 };
 use otel_arrow_dfe_engine::entity_context::set_pipeline_entity_key;
+use otel_arrow_dfe_engine::representation_metrics::RepresentationMetricRegistry;
 use otel_arrow_dfe_engine::testing::install_test_context_bindings;
 use otel_arrow_dfe_otap::OTAP_PIPELINE_FACTORY;
 use otel_arrow_dfe_state::store::ObservedStateStore;
@@ -49,7 +50,8 @@ fn test_telemetry_registries_cleanup() {
         "runtime metrics should be enabled for this test"
     );
 
-    // Pipeline + nodes + control channels (one per node) + pdata channels (sender+receiver per edge).
+    // Pipeline + nodes + control channels (one per node) + pdata channels (sender+receiver per edge)
+    // + representation-attributed entities of the pdata channels.
     let expected_entities = expected_entity_count(&config);
 
     let telemetry_system = InternalTelemetrySystem::default();
@@ -154,7 +156,8 @@ fn test_pipeline_fan_in_builds() {
         "runtime metrics should be enabled for this test"
     );
 
-    // Pipeline + nodes + control channels (one per node) + pdata channels (sender+receiver per edge).
+    // Pipeline + nodes + control channels (one per node) + pdata channels (sender+receiver per edge)
+    // + representation-attributed entities of the pdata channels.
     let expected_entities = expected_entity_count(&config);
 
     let telemetry_system = InternalTelemetrySystem::default();
@@ -198,7 +201,8 @@ fn test_pipeline_mixed_receivers_shared_channel_builds() {
         "runtime metrics should be enabled for this test"
     );
 
-    // Pipeline + nodes + control channels (one per node) + pdata channels (sender+receiver per edge).
+    // Pipeline + nodes + control channels (one per node) + pdata channels (sender+receiver per edge)
+    // + representation-attributed entities of the pdata channels.
     let expected_entities = expected_entity_count(&config);
 
     let telemetry_system = InternalTelemetrySystem::default();
@@ -321,9 +325,14 @@ fn otlp_receiver_config_value() -> serde_json::Value {
 fn expected_entity_count(config: &PipelineConfig) -> usize {
     let node_count = config.node_iter().count();
     let (sender_count, receiver_count) = expected_channel_counts(config);
+    let codecs = otel_arrow_dfe_pdata_codec::CodecRegistry::global().expect("valid linked codecs");
+    let representation_buckets =
+        RepresentationMetricRegistry::from_codec_registry(&codecs).bucket_count();
 
-    // Pipeline + nodes + control channels + pdata senders + pdata receivers.
-    1 + node_count + node_count + sender_count + receiver_count
+    // Pipeline + nodes + control channels + pdata senders + pdata receivers,
+    // plus one entity per pdata channel endpoint and representation bucket for
+    // content without a semantic signal.
+    1 + node_count + node_count + (sender_count + receiver_count) * (1 + representation_buckets)
 }
 
 fn expected_channel_counts(config: &PipelineConfig) -> (usize, usize) {

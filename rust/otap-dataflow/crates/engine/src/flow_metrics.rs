@@ -35,6 +35,7 @@ use otel_arrow_dfe_telemetry_macros::{attribute_set, metric_set};
 
 use crate::attributes::PipelineAttributeSet;
 use crate::context::PipelineContext;
+use crate::representation_metrics::{RepresentationFlowMetrics, RepresentationFlowSets};
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_config::policy::{DistributionTier, FlowMetric, TelemetryPolicy};
 
@@ -365,6 +366,8 @@ pub(crate) struct PipelineFlowMetricState {
     pub end_nodes: HashMap<usize, usize>,
     /// Mapping from node index -> flow metric index where this node is the start node.
     pub start_nodes: HashMap<usize, usize>,
+    /// Representation-attributed sets indexed by internal flow index.
+    pub representation_sets: Vec<RepresentationFlowSets>,
     /// Decision-node candidates keyed by node index. A processor at one of
     /// these indices that declares the drop capability records
     /// `dropped.items` attributed to itself via `flow.node.decision`.
@@ -459,7 +462,12 @@ pub(crate) struct DecisionFlowMetrics<ItemAccumulator> {
 /// methods can read and write them directly through the
 /// `flow_metric.<field>` access path.
 #[derive(Clone)]
-pub(crate) struct FlowMetricState<Marker, DurationMeasurement, ItemAccumulator> {
+pub(crate) struct FlowMetricState<
+    Marker,
+    DurationMeasurement,
+    ItemAccumulator,
+    RepresentationMeasurement,
+> {
     /// Marker for the most recent timing point on the current message's
     /// path through `process()`. Armed by `begin_process_timing` before
     /// each PData `process()` call and advanced by
@@ -495,6 +503,9 @@ pub(crate) struct FlowMetricState<Marker, DurationMeasurement, ItemAccumulator> 
     /// it will be used to represent other decision-related
     /// metrics like routing decisions.
     pub decision: DecisionFlowMetrics<ItemAccumulator>,
+    /// Input, output, and duration measurements for content without a
+    /// semantic signal. `None` unless this node starts or ends a flow.
+    pub representations: Option<RepresentationMeasurement>,
 }
 
 /// Concrete `FlowMetricState` for the local (`!Send`) `EffectHandler`.
@@ -502,6 +513,7 @@ pub(crate) type LocalFlowMetricState = FlowMetricState<
     Rc<Cell<Option<Instant>>>,
     RefCell<FlowDurationMeasurement>,
     Cell<FlowItemAccumulator>,
+    RefCell<RepresentationFlowMetrics>,
 >;
 
 /// Concrete `FlowMetricState` for the shared (`Send + Sync`)
@@ -510,6 +522,7 @@ pub(crate) type SharedFlowMetricState = FlowMetricState<
     Arc<Mutex<Option<Instant>>>,
     Arc<Mutex<FlowDurationMeasurement>>,
     Arc<Mutex<FlowItemAccumulator>>,
+    Arc<Mutex<RepresentationFlowMetrics>>,
 >;
 
 impl Default for LocalFlowMetricState {
@@ -536,6 +549,7 @@ impl Default for LocalFlowMetricState {
             decision: DecisionFlowMetrics {
                 dropped_items: None,
             },
+            representations: None,
         }
     }
 }
@@ -564,6 +578,7 @@ impl Default for SharedFlowMetricState {
             decision: DecisionFlowMetrics {
                 dropped_items: None,
             },
+            representations: None,
         }
     }
 }
@@ -597,6 +612,7 @@ pub(crate) fn build_flow_metric_state(
     let mut output_items_metrics = Vec::new();
     let mut output_message_metrics = Vec::new();
     let mut output_size_metrics = Vec::new();
+    let mut representation_sets = Vec::new();
     let mut end_nodes: HashMap<usize, usize> = HashMap::new();
     let mut start_nodes: HashMap<usize, usize> = HashMap::new();
     let mut decision_candidates: HashMap<usize, DecisionCandidate> = HashMap::new();
@@ -702,6 +718,19 @@ pub(crate) fn build_flow_metric_state(
                 &pipeline_context.metric_set_registrar_for_entity(entity_key),
             )
         });
+        let representation_set = RepresentationFlowSets::register(
+            pipeline_context,
+            entity_key,
+            flow_config.has(FlowMetric::InputMessages)
+                || flow_config.has(FlowMetric::InputItems)
+                || flow_config.has(FlowMetric::InputSize),
+            flow_config.has(FlowMetric::OutputMessages)
+                || flow_config.has(FlowMetric::OutputItems)
+                || flow_config.has(FlowMetric::OutputSize),
+            flow_config
+                .has(FlowMetric::ComputeDuration)
+                .then_some(flow_config.duration_distribution),
+        );
 
         // Register drop decision candidates for every processor node
         // within this flow's active range (inclusive of start and end). A
@@ -747,6 +776,7 @@ pub(crate) fn build_flow_metric_state(
         output_items_metrics.push(output_items_metric);
         output_message_metrics.push(output_message_metric);
         output_size_metrics.push(output_size_metric);
+        representation_sets.push(representation_set);
         let _ = end_nodes.insert(end_idx, id);
         let _ = start_nodes.insert(start_idx, id);
         resolved_ranges.push((start_idx, end_idx, flow_config.id.clone()));
@@ -764,6 +794,7 @@ pub(crate) fn build_flow_metric_state(
         output_items_metrics,
         output_message_metrics,
         output_size_metrics,
+        representation_sets,
         end_nodes,
         start_nodes,
         decision_candidates,
@@ -888,6 +919,7 @@ impl PipelineFlowMetricState {
             output_items_metrics: Vec::new(),
             output_message_metrics: Vec::new(),
             output_size_metrics: Vec::new(),
+            representation_sets: Vec::new(),
             end_nodes: HashMap::new(),
             start_nodes: HashMap::new(),
             decision_candidates: HashMap::new(),
@@ -1017,6 +1049,7 @@ mod tests {
             output_items_metrics: vec![Some(output_items_metric)],
             output_message_metrics: vec![None],
             output_size_metrics: vec![None],
+            representation_sets: vec![RepresentationFlowSets::default()],
             end_nodes: HashMap::from([(2, 0)]),
             start_nodes: HashMap::from([(0, 0)]),
             decision_candidates: HashMap::new(),

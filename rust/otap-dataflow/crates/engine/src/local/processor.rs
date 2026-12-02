@@ -51,10 +51,12 @@ use crate::node::NodeId;
 use crate::output_router::OutputRouter;
 use crate::process_duration::ComputeDuration;
 use crate::processor::ProcessorRuntimeRequirements;
+use crate::representation_metrics::{FlowMeasurement, MetricSubject, RepresentationFlowMetrics};
 use crate::runtime_services::{CodecEffectHandler, PipelineRuntimeServices};
 use crate::{WakeupError, WakeupSetOutcome};
 use async_trait::async_trait;
 use otel_arrow_dfe_config::{PortName, SignalType};
+use otel_arrow_dfe_pdata::PdataRepresentationId;
 use otel_arrow_dfe_pdata_codec::CodecService;
 use otel_arrow_dfe_telemetry::common_attributes::SignalAttributes;
 use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
@@ -301,6 +303,25 @@ impl<PData> EffectHandler<PData> {
         };
     }
 
+    /// Sets the flow metrics recorded for content without a semantic signal.
+    pub(crate) fn set_flow_representation_metrics(
+        &mut self,
+        metrics: Option<RepresentationFlowMetrics>,
+    ) {
+        self.flow.representations = metrics.map(RefCell::new);
+    }
+
+    /// Records a flow measurement for content attributed to `representation`.
+    fn record_flow_representation(
+        &self,
+        representation: &PdataRepresentationId,
+        measurement: FlowMeasurement,
+    ) {
+        if let Some(metrics) = self.flow.representations.as_ref() {
+            metrics.borrow_mut().record(representation, measurement);
+        }
+    }
+
     /// Returns whether this node is a flow_metric start node.
     #[must_use]
     pub fn is_flow_start(&self) -> bool {
@@ -501,6 +522,9 @@ impl<PData> EffectHandler<PData> {
             }
             let _ = self.core.metrics_reporter.report_measurement(metrics);
         }
+        if let Some(metrics) = self.flow.representations.as_mut() {
+            let _ = metrics.get_mut().report(&mut self.core.metrics_reporter);
+        }
     }
 
     /// Drains and reliably hands off final flow metrics during processor shutdown.
@@ -608,6 +632,17 @@ impl<PData> EffectHandler<PData> {
             }
             let _ = reporter
                 .report_measurement_reliably_until(metrics, deadline)
+                .await?;
+        }
+        let snapshots = self
+            .flow
+            .representations
+            .as_mut()
+            .map(|metrics| metrics.get_mut().terminal_snapshots())
+            .unwrap_or_default();
+        for snapshot in snapshots {
+            let _ = reporter
+                .report_snapshot_reliably_until(snapshot, deadline)
                 .await?;
         }
         Ok(())
@@ -852,32 +887,82 @@ impl<PData> crate::processor::FlowMetricEffectHandler for EffectHandler<PData> {
         EffectHandler::take_elapsed_since_send_marker_ns(self)
     }
     #[inline]
-    fn record_flow_duration(&self, signal: SignalType, total: u64) {
-        EffectHandler::record_flow_duration(self, signal, total);
+    fn record_flow_duration(&self, subject: MetricSubject<'_>, total: u64) {
+        match subject {
+            MetricSubject::Signal(signal) => {
+                EffectHandler::record_flow_duration(self, signal, total);
+            }
+            MetricSubject::Representation(id) => self.record_flow_representation(
+                id,
+                FlowMeasurement::DurationSeconds(total as f64 / 1_000_000_000.0),
+            ),
+        }
     }
     #[inline]
-    fn record_flow_input_items(&self, signal: SignalType, items: u64) {
-        EffectHandler::record_flow_input_items(self, signal, items);
+    fn record_flow_input_items(&self, subject: MetricSubject<'_>, items: u64) {
+        match subject {
+            MetricSubject::Signal(signal) => {
+                EffectHandler::record_flow_input_items(self, signal, items);
+            }
+            MetricSubject::Representation(id) => {
+                self.record_flow_representation(id, FlowMeasurement::InputItems(items));
+            }
+        }
     }
     #[inline]
-    fn record_flow_input_message(&self, signal: SignalType) {
-        EffectHandler::record_flow_input_message(self, signal);
+    fn record_flow_input_message(&self, subject: MetricSubject<'_>) {
+        match subject {
+            MetricSubject::Signal(signal) => {
+                EffectHandler::record_flow_input_message(self, signal);
+            }
+            MetricSubject::Representation(id) => {
+                self.record_flow_representation(id, FlowMeasurement::InputMessage);
+            }
+        }
     }
     #[inline]
-    fn record_flow_input_size(&self, signal: SignalType, size: u64) {
-        EffectHandler::record_flow_input_size(self, signal, size);
+    fn record_flow_input_size(&self, subject: MetricSubject<'_>, size: u64) {
+        match subject {
+            MetricSubject::Signal(signal) => {
+                EffectHandler::record_flow_input_size(self, signal, size);
+            }
+            MetricSubject::Representation(id) => {
+                self.record_flow_representation(id, FlowMeasurement::InputSize(size));
+            }
+        }
     }
     #[inline]
-    fn record_flow_output_items(&self, signal: SignalType, items: u64) {
-        EffectHandler::record_flow_output_items(self, signal, items);
+    fn record_flow_output_items(&self, subject: MetricSubject<'_>, items: u64) {
+        match subject {
+            MetricSubject::Signal(signal) => {
+                EffectHandler::record_flow_output_items(self, signal, items);
+            }
+            MetricSubject::Representation(id) => {
+                self.record_flow_representation(id, FlowMeasurement::OutputItems(items));
+            }
+        }
     }
     #[inline]
-    fn record_flow_output_message(&self, signal: SignalType) {
-        EffectHandler::record_flow_output_message(self, signal);
+    fn record_flow_output_message(&self, subject: MetricSubject<'_>) {
+        match subject {
+            MetricSubject::Signal(signal) => {
+                EffectHandler::record_flow_output_message(self, signal);
+            }
+            MetricSubject::Representation(id) => {
+                self.record_flow_representation(id, FlowMeasurement::OutputMessage);
+            }
+        }
     }
     #[inline]
-    fn record_flow_output_size(&self, signal: SignalType, size: u64) {
-        EffectHandler::record_flow_output_size(self, signal, size);
+    fn record_flow_output_size(&self, subject: MetricSubject<'_>, size: u64) {
+        match subject {
+            MetricSubject::Signal(signal) => {
+                EffectHandler::record_flow_output_size(self, signal, size);
+            }
+            MetricSubject::Representation(id) => {
+                self.record_flow_representation(id, FlowMeasurement::OutputSize(size));
+            }
+        }
     }
 }
 
@@ -966,7 +1051,7 @@ mod tests {
             self.frames.pop()
         }
 
-        fn signal(&self) -> Option<SignalType> {
+        fn metric_subject(&self) -> Option<MetricSubject<'_>> {
             None
         }
 

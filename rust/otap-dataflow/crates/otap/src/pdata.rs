@@ -35,6 +35,7 @@ use otel_arrow_dfe_engine::pdata_context::{
 use otel_arrow_dfe_engine::processor::{
     FlowMetricEffectHandler, FlowMetricHook, ProcessorRuntimeRequirements,
 };
+use otel_arrow_dfe_engine::representation_metrics::MetricSubject;
 use otel_arrow_dfe_engine::runtime_services::CodecEffectHandler;
 use otel_arrow_dfe_engine::{
     ConsumerEffectHandlerExtension, FlowMetricAccumulation, Interests,
@@ -330,21 +331,18 @@ impl Context {
         }
     }
 
-    /// Record the per-signal item count emitted by the current node at send
-    /// time onto the top frame, and remember the pdata's signal on the context.
-    /// Called only when the node has `NODE_ITEM_COUNTS` interest.
-    pub(crate) fn stamp_output_items(&mut self, items: u32, signal: SignalType) {
-        self.capture_signal(signal);
+    /// Record the item count emitted by the current node at send time onto
+    /// the top frame. Called only when the node has `NODE_ITEM_COUNTS`
+    /// interest.
+    pub(crate) fn stamp_output_items(&mut self, items: u32) {
         if let Some(top) = self.stack.last_mut() {
             top.output_items = items;
         }
     }
 
-    /// Record the per-signal item count received by the current node
-    /// time onto the top frame, and remember the pdata's signal on the context.
+    /// Record the item count received by the current node onto the top frame.
     /// Called only when the node has `NODE_ITEM_COUNTS` interest.
-    pub(crate) fn stamp_input_items(&mut self, items: u32, signal: SignalType) {
-        self.capture_signal(signal);
+    pub(crate) fn stamp_input_items(&mut self, items: u32) {
         if let Some(top) = self.stack.last_mut() {
             top.input_items = items;
         }
@@ -570,8 +568,8 @@ impl otel_arrow_dfe_engine::Unwindable for OtapPdata {
         self.context.pop_frame()
     }
 
-    fn signal(&self) -> Option<SignalType> {
-        self.single_signal()
+    fn metric_subject(&self) -> Option<MetricSubject<'_>> {
+        OtapPdata::metric_subject(self)
     }
 
     fn drop_payload(&mut self) {
@@ -799,6 +797,30 @@ impl OtapPdata {
         self.payload.require_single_signal()
     }
 
+    /// Returns what node, channel, and flow metrics attribute this pdata to:
+    /// its single semantic signal, or its Arrow representation when it carries
+    /// no semantic signal. Returns `None` for content with several signals.
+    #[must_use]
+    pub fn metric_subject(&self) -> Option<MetricSubject<'_>> {
+        if let Some(signal) = self.single_signal() {
+            return Some(MetricSubject::Signal(signal));
+        }
+        self.payload
+            .pdata_arrow_ref()
+            .filter(|records| records.semantic_signals().is_empty())
+            .map(|records| MetricSubject::Representation(records.representation().id()))
+    }
+
+    /// Returns whether node metrics attribute this pdata at all, and its
+    /// signal when they attribute it to one.
+    fn metric_attribution(&self) -> (bool, Option<SignalType>) {
+        match self.metric_subject() {
+            Some(MetricSubject::Signal(signal)) => (true, Some(signal)),
+            Some(MetricSubject::Representation(_)) => (true, None),
+            None => (false, None),
+        }
+    }
+
     /// True if the payload is empty. By definition, we can skip sending an
     /// empty request.
     #[must_use]
@@ -948,18 +970,17 @@ impl OtapPdata {
         let trigger = (node_interests & Interests::SOURCE_TAGGING) | output_interests;
         if !trigger.is_empty() {
             self.context.update_send_context(node_id, output_interests);
-            // Per-signal node metrics skip pdata without exactly one signal.
-            let signal = self.single_signal();
+            // Node metrics skip pdata attributed to neither a signal nor a
+            // representation.
+            let (attributed, signal) = self.metric_attribution();
             if !output_interests.is_empty()
                 && let Some(signal) = signal
             {
                 self.context.capture_signal(signal);
             }
-            if output_interests.contains(Interests::NODE_ITEM_COUNTS)
-                && let Some(signal) = signal
-            {
+            if output_interests.contains(Interests::NODE_ITEM_COUNTS) && attributed {
                 let items = u32::try_from(self.num_items()).unwrap_or(u32::MAX);
-                self.context.stamp_output_items(items, signal);
+                self.context.stamp_output_items(items);
             }
             if output_interests.contains(Interests::NODE_SIZE)
                 && let Some(size) = self.num_bytes()
@@ -1499,17 +1520,9 @@ fn flow_accumulate<H: FlowMetricEffectHandler>(
     data.add_flow_compute(delta_ns);
     if is_end {
         let total = data.take_flow_compute();
-        // Flow metrics are keyed by signal, so pdata without exactly one is not recorded.
-        let Some(signal) = data.single_signal() else {
+        // Pdata attributed to neither a signal nor a representation is not recorded.
+        if data.metric_subject().is_none() {
             return;
-        };
-        if let Some(total) = total
-            && interests.contains(FlowMetricInterests::COMPUTE_DURATION)
-        {
-            handler.record_flow_duration(signal, total);
-        }
-        if emitted_output && interests.contains(FlowMetricInterests::OUTPUT_MESSAGES) {
-            handler.record_flow_output_message(signal);
         }
         // num_items() is only called at flow_metric boundaries to keep
         // overhead off the per-node hot path. At the end node this
@@ -1517,14 +1530,29 @@ fn flow_accumulate<H: FlowMetricEffectHandler>(
         // the flow_metric range. The hook records every traversal,
         // including zero-item batches, although a zero-delta counter is
         // omitted from exported snapshots.
-        if emitted_output && interests.contains(FlowMetricInterests::OUTPUT_ITEMS) {
-            handler.record_flow_output_items(signal, data.num_items() as u64);
-        }
-        if emitted_output
-            && interests.contains(FlowMetricInterests::OUTPUT_SIZE)
-            && let Some(size) = data.num_bytes()
+        let items = (emitted_output && interests.contains(FlowMetricInterests::OUTPUT_ITEMS))
+            .then(|| data.num_items() as u64);
+        let size = if emitted_output && interests.contains(FlowMetricInterests::OUTPUT_SIZE) {
+            data.num_bytes()
+        } else {
+            None
+        };
+        let Some(subject) = data.metric_subject() else {
+            return;
+        };
+        if let Some(total) = total
+            && interests.contains(FlowMetricInterests::COMPUTE_DURATION)
         {
-            handler.record_flow_output_size(signal, size as u64);
+            handler.record_flow_duration(subject, total);
+        }
+        if emitted_output && interests.contains(FlowMetricInterests::OUTPUT_MESSAGES) {
+            handler.record_flow_output_message(subject);
+        }
+        if let Some(items) = items {
+            handler.record_flow_output_items(subject, items);
+        }
+        if let Some(size) = size {
+            handler.record_flow_output_size(subject, size as u64);
         }
     }
 }
@@ -1545,22 +1573,30 @@ impl FlowMetricHook for OtapPdata {
     /// every traversal, including zero-item batches, although a zero-delta
     /// counter is omitted from exported snapshots.
     fn after_processor_receive<H: FlowMetricEffectHandler>(&mut self, handler: &H) {
-        // Flow metrics are keyed by signal, so pdata without exactly one is not recorded.
-        if handler.is_flow_start()
-            && let Some(signal) = self.single_signal()
-        {
-            let interests = handler.flow_metric_interests();
-            if interests.contains(FlowMetricInterests::INPUT_MESSAGES) {
-                handler.record_flow_input_message(signal);
-            }
-            if interests.contains(FlowMetricInterests::INPUT_ITEMS) {
-                handler.record_flow_input_items(signal, self.num_items() as u64);
-            }
-            if interests.contains(FlowMetricInterests::INPUT_SIZE)
-                && let Some(size) = self.num_bytes()
-            {
-                handler.record_flow_input_size(signal, size as u64);
-            }
+        // Pdata attributed to neither a signal nor a representation is not recorded.
+        if !handler.is_flow_start() || self.metric_subject().is_none() {
+            return;
+        }
+        let interests = handler.flow_metric_interests();
+        let items = interests
+            .contains(FlowMetricInterests::INPUT_ITEMS)
+            .then(|| self.num_items() as u64);
+        let size = if interests.contains(FlowMetricInterests::INPUT_SIZE) {
+            self.num_bytes()
+        } else {
+            None
+        };
+        let Some(subject) = self.metric_subject() else {
+            return;
+        };
+        if interests.contains(FlowMetricInterests::INPUT_MESSAGES) {
+            handler.record_flow_input_message(subject);
+        }
+        if let Some(items) = items {
+            handler.record_flow_input_items(subject, items);
+        }
+        if let Some(size) = size {
+            handler.record_flow_input_size(subject, size as u64);
         }
     }
 }
@@ -1695,8 +1731,9 @@ impl_message_source_ext!(
 impl otel_arrow_dfe_engine::ReceivedAtNode for OtapPdata {
     fn received_at_node(&mut self, node_id: usize, node_interests: Interests) {
         self.context.push_entry_frame(node_id, node_interests);
-        // Per-signal node metrics skip pdata without exactly one signal.
-        let signal = self.single_signal();
+        // Node metrics skip pdata attributed to neither a signal nor a
+        // representation.
+        let (attributed, signal) = self.metric_attribution();
         if node_interests.intersects(
             Interests::NODE_INPUT_METRICS
                 | Interests::NODE_COMPLETION_DURATION
@@ -1706,11 +1743,9 @@ impl otel_arrow_dfe_engine::ReceivedAtNode for OtapPdata {
         {
             self.context.capture_signal(signal);
         }
-        if node_interests.contains(Interests::NODE_ITEM_COUNTS)
-            && let Some(signal) = signal
-        {
+        if node_interests.contains(Interests::NODE_ITEM_COUNTS) && attributed {
             let items = u32::try_from(self.num_items()).unwrap_or(u32::MAX);
-            self.context.stamp_input_items(items, signal);
+            self.context.stamp_input_items(items);
         }
         if node_interests.contains(Interests::NODE_SIZE)
             && let Some(size) = self.num_bytes()
@@ -1753,7 +1788,7 @@ mod test {
     use otel_arrow_dfe_engine::shared::receiver::EffectHandler as SharedReceiverEffectHandler;
     use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
     use pretty_assertions::assert_eq;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
     use std::mem::size_of;
     use std::sync::Arc;
@@ -2116,6 +2151,7 @@ mod test {
         output_size: Cell<u64>,
         stop_signals: Cell<u64>,
         stop_signals_calls: Cell<u32>,
+        subjects: RefCell<Vec<String>>,
     }
 
     impl FakeFlowMetricHandler {
@@ -2135,6 +2171,7 @@ mod test {
                 output_size: Cell::new(0),
                 stop_signals: Cell::new(0),
                 stop_signals_calls: Cell::new(0),
+                subjects: RefCell::default(),
             }
         }
 
@@ -2154,7 +2191,18 @@ mod test {
                 output_size: Cell::new(0),
                 stop_signals: Cell::new(0),
                 stop_signals_calls: Cell::new(0),
+                subjects: RefCell::default(),
             }
+        }
+
+        /// Notes the subject of one record call as `signal:<signal>` or
+        /// `representation:<id>`.
+        fn note(&self, subject: MetricSubject<'_>) {
+            let subject = match subject {
+                MetricSubject::Signal(signal) => format!("signal:{signal:?}"),
+                MetricSubject::Representation(id) => format!("representation:{}", id.as_str()),
+            };
+            self.subjects.borrow_mut().push(subject);
         }
     }
 
@@ -2179,42 +2227,51 @@ mod test {
             }
         }
 
-        fn record_flow_duration(&self, _signal: SignalType, total: u64) {
+        fn record_flow_duration(&self, subject: MetricSubject<'_>, total: u64) {
+            self.note(subject);
             self.stop_total.set(total);
             self.stop_total_calls.set(self.stop_total_calls.get() + 1);
         }
 
-        fn record_flow_input_items(&self, _signal: SignalType, items: u64) {
+        fn record_flow_input_items(&self, subject: MetricSubject<'_>, items: u64) {
+            self.note(subject);
             self.start_signals.set(items);
             self.start_signals_calls
                 .set(self.start_signals_calls.get() + 1);
         }
 
-        fn record_flow_output_items(&self, _signal: SignalType, items: u64) {
+        fn record_flow_output_items(&self, subject: MetricSubject<'_>, items: u64) {
+            self.note(subject);
             self.stop_signals.set(items);
             self.stop_signals_calls
                 .set(self.stop_signals_calls.get() + 1);
         }
 
-        fn record_flow_input_message(&self, _signal: SignalType) {
+        fn record_flow_input_message(&self, subject: MetricSubject<'_>) {
+            self.note(subject);
             self.input_messages.set(self.input_messages.get() + 1);
         }
 
-        fn record_flow_input_size(&self, _signal: SignalType, size: u64) {
+        fn record_flow_input_size(&self, subject: MetricSubject<'_>, size: u64) {
+            self.note(subject);
             self.input_size.set(size);
         }
 
-        fn record_flow_output_message(&self, _signal: SignalType) {
+        fn record_flow_output_message(&self, subject: MetricSubject<'_>) {
+            self.note(subject);
             self.output_messages.set(self.output_messages.get() + 1);
         }
 
-        fn record_flow_output_size(&self, _signal: SignalType, size: u64) {
+        fn record_flow_output_size(&self, subject: MetricSubject<'_>, size: u64) {
+            self.note(subject);
             self.output_size.set(size);
         }
     }
 
     /// Scenario: PData traverses the start and end boundaries of an active flow.
-    /// Guarantees: the hooks record input and output item totals at their boundaries.
+    /// Guarantees: the hooks record input and output item totals at their
+    /// boundaries, attributed to the pdata's signal and never to a
+    /// representation.
     #[test]
     fn flow_hooks_record_start_and_end_signal_counts() {
         let mut pdata = create_test_pdata();
@@ -2241,6 +2298,11 @@ mod test {
         assert_eq!(end_handler.stop_signals.get(), signals);
         assert_eq!(end_handler.output_size.get(), size);
         assert!(end_handler.stop_total.get() > 0);
+        for handler in [&start_handler, &end_handler] {
+            let subjects = handler.subjects.borrow();
+            assert!(!subjects.is_empty());
+            assert!(subjects.iter().all(|subject| subject == "signal:Logs"));
+        }
     }
 
     /// Scenario: a flow start or end boundary receives a zero-item batch.
@@ -2334,52 +2396,65 @@ mod test {
 
     /// Scenario: Pdata with an empty semantic signal set crosses the start and
     /// end boundaries of an active flow, with every flow measurement enabled.
-    /// Guarantees: No flow message, item, size, or duration measurement is
-    /// recorded, so nothing is attributed to a guessed signal, and the flow
-    /// compute state is still cleared at the end boundary.
+    /// Guarantees: Every flow message, item, and duration measurement is
+    /// recorded against the pdata's representation and none against a signal,
+    /// and the flow compute state is still cleared at the end boundary.
     #[test]
-    fn flow_hooks_skip_pdata_without_a_signal() {
+    fn flow_hooks_attribute_pdata_without_a_signal_to_its_representation() {
         let mut pdata = empty_signal_set_pdata();
         assert_eq!(pdata.single_signal(), None);
 
         let start_handler = FakeFlowMetricHandler::start(5);
         pdata.after_processor_receive(&start_handler);
         pdata.before_processor_send(&start_handler);
-        assert_eq!(start_handler.input_messages.get(), 0);
-        assert_eq!(start_handler.start_signals_calls.get(), 0);
-        assert_eq!(start_handler.input_size.get(), 0);
+        assert_eq!(start_handler.input_messages.get(), 1);
+        assert_eq!(start_handler.start_signals_calls.get(), 1);
+        assert_eq!(start_handler.start_signals.get(), 3);
         assert!(pdata.has_active_flow_metric());
 
         let end_handler = FakeFlowMetricHandler::end(7);
         pdata.after_processor_receive(&end_handler);
         pdata.before_processor_send(&end_handler);
-        assert_eq!(end_handler.stop_total_calls.get(), 0);
-        assert_eq!(end_handler.output_messages.get(), 0);
-        assert_eq!(end_handler.stop_signals_calls.get(), 0);
-        assert_eq!(end_handler.output_size.get(), 0);
+        assert_eq!(end_handler.stop_total_calls.get(), 1);
+        assert_eq!(end_handler.output_messages.get(), 1);
+        assert_eq!(end_handler.stop_signals_calls.get(), 1);
+        assert_eq!(end_handler.stop_signals.get(), 3);
         assert!(!pdata.has_active_flow_metric());
+        for handler in [&start_handler, &end_handler] {
+            let subjects = handler.subjects.borrow();
+            assert!(!subjects.is_empty());
+            assert!(
+                subjects
+                    .iter()
+                    .all(|subject| subject == "representation:test.unsignaled")
+            );
+        }
     }
 
     /// Scenario: Pdata with an empty semantic signal set enters a node and
     /// leaves a source with message and item-count interests, then its
     /// payload is dropped during unwinding.
-    /// Guarantees: No signal is captured and no item count is stamped, and the
-    /// engine's signal accessor (used for node outcome and channel metrics)
-    /// returns `None` before and after the drop, so those per-signal metrics
-    /// are skipped rather than counted as logs.
+    /// Guarantees: Item counts are stamped for the node metrics, no signal is
+    /// captured, and the engine sees the pdata's representation as its metric
+    /// subject before and after the drop, so node and channel metrics count it
+    /// by representation rather than as a guessed signal.
     #[test]
-    fn node_and_channel_metrics_skip_pdata_without_a_signal() {
+    fn node_and_channel_metrics_attribute_pdata_without_a_signal_to_its_representation() {
         use otel_arrow_dfe_engine::{ReceivedAtNode, Unwindable};
 
+        let id = otel_arrow_dfe_pdata::PdataRepresentationId::new("test.unsignaled");
         let mut pdata = empty_signal_set_pdata();
         pdata.received_at_node(
             42,
             Interests::NODE_INPUT_METRICS | Interests::NODE_ITEM_COUNTS,
         );
         let frame = pdata.context.frames().last().expect("consumer frame");
-        assert_eq!(frame.input_items, 0);
+        assert_eq!(frame.input_items, 3);
         assert_eq!(pdata.context.signal(), None);
-        assert_eq!(Unwindable::signal(&pdata), None);
+        assert_eq!(
+            Unwindable::metric_subject(&pdata),
+            Some(MetricSubject::Representation(&id))
+        );
 
         let mut source = empty_signal_set_pdata();
         source.prepare_source_send(
@@ -2388,12 +2463,15 @@ mod test {
             true,
         );
         let frame = source.context.frames().last().expect("source frame");
-        assert_eq!(frame.output_items, 0);
+        assert_eq!(frame.output_items, 3);
         assert_eq!(source.context.signal(), None);
 
         pdata.drop_payload();
         assert!(pdata.semantic_signals().is_empty());
-        assert_eq!(Unwindable::signal(&pdata), None);
+        assert_eq!(
+            Unwindable::metric_subject(&pdata),
+            Some(MetricSubject::Representation(&id))
+        );
     }
 
     #[tokio::test]
@@ -3274,7 +3352,10 @@ mod test {
         assert_eq!(f_cm.len(), 1);
         assert_eq!(f_cm[0].input_items, 0);
         assert_eq!(pdata_cm.context.signal(), Some(SignalType::Logs));
-        assert_eq!(pdata_cm.signal(), Some(SignalType::Logs));
+        assert_eq!(
+            Unwindable::metric_subject(&pdata_cm),
+            Some(MetricSubject::Signal(SignalType::Logs))
+        );
 
         // Completion duration only: capture the signal without stamping an input count.
         let mut pdata2 = create_test_pdata();

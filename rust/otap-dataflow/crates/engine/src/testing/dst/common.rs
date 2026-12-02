@@ -68,7 +68,7 @@ impl Unwindable for DstPData {
         self.frames.pop()
     }
 
-    fn signal(&self) -> Option<otel_arrow_dfe_config::SignalType> {
+    fn metric_subject(&self) -> Option<crate::representation_metrics::MetricSubject<'_>> {
         None
     }
 

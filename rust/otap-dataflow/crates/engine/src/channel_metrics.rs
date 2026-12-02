@@ -8,6 +8,9 @@
 //! and `channel.kind`.
 
 use crate::attributes::ChannelKind;
+use crate::representation_metrics::{
+    MetricAttribution, RepresentationChannelReceiverMetrics, RepresentationChannelSenderMetricSets,
+};
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_telemetry::attributes::AttributeEnum as _;
 use otel_arrow_dfe_telemetry::common_attributes::{
@@ -251,6 +254,8 @@ pub(crate) fn control_channel_id(name: &str) -> Cow<'static, str> {
 pub(crate) struct PdataChannelSenderMetricSets {
     pub(crate) messages: MeasurementMetricSet<ChannelSenderMetrics>,
     pub(crate) failures: MeasurementMetricSet<ChannelSenderFailureMetrics>,
+    /// Sets for content without a semantic signal, indexed by representation bucket.
+    pub(crate) representations: Box<[RepresentationChannelSenderMetricSets]>,
 }
 
 impl PdataChannelSenderMetricSets {
@@ -270,6 +275,8 @@ pub(crate) struct ControlChannelSenderMetricSets {
 pub(crate) struct PdataChannelReceiverMetricSets {
     pub(crate) messages: MeasurementMetricSet<ChannelReceiverMetrics>,
     pub(crate) state: MetricSet<ChannelReceiverStateMetrics>,
+    /// Sets for content without a semantic signal, indexed by representation bucket.
+    pub(crate) representations: Box<[MetricSet<RepresentationChannelReceiverMetrics>]>,
 }
 
 impl PdataChannelReceiverMetricSets {
@@ -302,20 +309,24 @@ impl ChannelSenderMetricsState {
     }
 
     #[inline]
-    pub(crate) fn record_send_ok(&mut self, signal: Option<SignalType>) {
+    pub(crate) fn record_send_ok(&mut self, attribution: Option<MetricAttribution>) {
         match &mut self.metrics {
-            ChannelSenderMetricSets::Pdata(metrics) => {
-                if let Some(signal) = signal {
-                    metrics
-                        .messages
-                        .with(SignalOutcomeAttributes {
-                            signal,
-                            outcome: Outcome::Success,
-                        })
-                        .messages
-                        .inc();
+            ChannelSenderMetricSets::Pdata(metrics) => match attribution {
+                Some(MetricAttribution::Signal(signal)) => metrics
+                    .messages
+                    .with(SignalOutcomeAttributes {
+                        signal,
+                        outcome: Outcome::Success,
+                    })
+                    .messages
+                    .inc(),
+                Some(MetricAttribution::Representation(index)) => {
+                    if let Some(metrics) = metrics.representations.get_mut(index.get()) {
+                        metrics.record(Outcome::Success, None);
+                    }
                 }
-            }
+                None => {}
+            },
             ChannelSenderMetricSets::Control(metrics) => metrics
                 .messages
                 .with(OutcomeAttributes {
@@ -329,7 +340,7 @@ impl ChannelSenderMetricsState {
     #[inline]
     pub(crate) fn record_send_error(
         &mut self,
-        signal: Option<SignalType>,
+        attribution: Option<MetricAttribution>,
         error_type: ChannelSendErrorType,
     ) {
         let outcome = match error_type {
@@ -337,8 +348,8 @@ impl ChannelSenderMetricsState {
             ChannelSendErrorType::Closed => Outcome::Failure,
         };
         match &mut self.metrics {
-            ChannelSenderMetricSets::Pdata(metrics) => {
-                if let Some(signal) = signal {
+            ChannelSenderMetricSets::Pdata(metrics) => match attribution {
+                Some(MetricAttribution::Signal(signal)) => {
                     metrics
                         .messages
                         .with(SignalOutcomeAttributes { signal, outcome })
@@ -350,7 +361,13 @@ impl ChannelSenderMetricsState {
                         .failures
                         .inc();
                 }
-            }
+                Some(MetricAttribution::Representation(index)) => {
+                    if let Some(metrics) = metrics.representations.get_mut(index.get()) {
+                        metrics.record(outcome, Some(error_type));
+                    }
+                }
+                None => {}
+            },
             ChannelSenderMetricSets::Control(metrics) => {
                 metrics
                     .messages
@@ -374,7 +391,11 @@ impl ChannelSenderMetricsState {
         match &mut self.metrics {
             ChannelSenderMetricSets::Pdata(metrics) => {
                 metrics_reporter.report_measurement(&mut metrics.messages)?;
-                metrics_reporter.report_measurement(&mut metrics.failures)
+                metrics_reporter.report_measurement(&mut metrics.failures)?;
+                for representation in &mut metrics.representations {
+                    representation.report(metrics_reporter)?;
+                }
+                Ok(())
             }
             ChannelSenderMetricSets::Control(metrics) => {
                 metrics_reporter.report_measurement(&mut metrics.messages)?;
@@ -389,6 +410,9 @@ impl ChannelSenderMetricsState {
             ChannelSenderMetricSets::Pdata(metrics) => {
                 snapshots.extend(metrics.messages.terminal_snapshots());
                 snapshots.extend(metrics.failures.terminal_snapshots());
+                for representation in &mut metrics.representations {
+                    snapshots.extend(representation.terminal_snapshots());
+                }
             }
             ChannelSenderMetricSets::Control(metrics) => {
                 snapshots.extend(metrics.messages.terminal_snapshots());
@@ -459,17 +483,21 @@ impl<Q: ChannelQueueDepth> ChannelReceiverMetricsState<Q> {
     }
 
     #[inline]
-    pub(crate) fn record_recv_ok(&mut self, signal: Option<SignalType>) {
+    pub(crate) fn record_recv_ok(&mut self, attribution: Option<MetricAttribution>) {
         match &mut self.metrics {
-            ChannelReceiverMetricSets::Pdata(metrics) => {
-                if let Some(signal) = signal {
-                    metrics
-                        .messages
-                        .with(SignalAttributes { signal })
-                        .messages
-                        .inc();
+            ChannelReceiverMetricSets::Pdata(metrics) => match attribution {
+                Some(MetricAttribution::Signal(signal)) => metrics
+                    .messages
+                    .with(SignalAttributes { signal })
+                    .messages
+                    .inc(),
+                Some(MetricAttribution::Representation(index)) => {
+                    if let Some(metrics) = metrics.representations.get_mut(index.get()) {
+                        metrics.messages.inc();
+                    }
                 }
-            }
+                None => {}
+            },
             ChannelReceiverMetricSets::Control(metrics) => metrics.metrics.messages.inc(),
         }
     }
@@ -497,6 +525,9 @@ impl<Q: ChannelQueueDepth> ChannelReceiverMetricsState<Q> {
         match &mut self.metrics {
             ChannelReceiverMetricSets::Pdata(metrics) => {
                 metrics_reporter.report_measurement(&mut metrics.messages)?;
+                for representation in &mut metrics.representations {
+                    metrics_reporter.report(representation)?;
+                }
                 metrics_reporter.report(&mut metrics.state)
             }
             ChannelReceiverMetricSets::Control(metrics) => {
@@ -510,6 +541,9 @@ impl<Q: ChannelQueueDepth> ChannelReceiverMetricsState<Q> {
         match &mut self.metrics {
             ChannelReceiverMetricSets::Pdata(metrics) => {
                 let mut snapshots = metrics.messages.terminal_snapshots();
+                for representation in &mut metrics.representations {
+                    snapshots.extend(representation.terminal_snapshots());
+                }
                 snapshots.extend(metrics.state.terminal_snapshots());
                 snapshots
             }
@@ -598,9 +632,16 @@ mod tests {
     use crate::attributes::{ChannelImplementation, ChannelMode, ChannelType};
     use crate::context::{ControllerContext, PipelineContext};
     use crate::local::message::{LocalReceiver, LocalSender};
+    use crate::representation_metrics::{
+        MetricAttributor, MetricSubject, RepresentationChannelSenderMetricSets,
+        TEST_REGISTERED_REPRESENTATION, register_channel_receiver_metrics,
+        test_pipeline_ctx_with_representation,
+    };
     use otel_arrow_dfe_channel::error::{RecvError, SendError};
     use otel_arrow_dfe_channel::mpsc;
     use otel_arrow_dfe_config::node::NodeKind;
+    use otel_arrow_dfe_pdata::PdataRepresentationId;
+    use otel_arrow_dfe_telemetry::common_attributes::{Outcome, OutcomeAttributes};
     use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
     use std::collections::HashMap;
 
@@ -609,8 +650,20 @@ mod tests {
         signal: SignalType,
     }
 
-    fn test_signal(message: &TestMessage) -> Option<SignalType> {
-        Some(message.signal)
+    fn test_subject(message: &TestMessage) -> Option<MetricSubject<'_>> {
+        Some(MetricSubject::Signal(message.signal))
+    }
+
+    fn test_attributor(pipeline_ctx: &PipelineContext) -> MetricAttributor<TestMessage> {
+        MetricAttributor::new(test_subject, pipeline_ctx.representation_metrics())
+    }
+
+    /// A message without a semantic signal, identified by its representation.
+    #[derive(Debug)]
+    struct RepresentationMessage(PdataRepresentationId);
+
+    fn representation_subject(message: &RepresentationMessage) -> Option<MetricSubject<'_>> {
+        Some(MetricSubject::Representation(&message.0))
     }
 
     fn test_context() -> PipelineContext {
@@ -633,6 +686,11 @@ mod tests {
         ChannelSenderMetricSets::Pdata(PdataChannelSenderMetricSets {
             messages: pipeline_ctx.register_measurement_metric_set_for_entity(entity_key),
             failures: pipeline_ctx.register_measurement_metric_set_for_entity(entity_key),
+            representations: RepresentationChannelSenderMetricSets::register(
+                pipeline_ctx,
+                None,
+                entity_key,
+            ),
         })
     }
 
@@ -643,6 +701,7 @@ mod tests {
         ChannelReceiverMetricSets::Pdata(PdataChannelReceiverMetricSets {
             messages: pipeline_ctx.register_measurement_metric_set_for_entity(entity_key),
             state: pipeline_ctx.register_metric_set_for_entity(entity_key),
+            representations: register_channel_receiver_metrics(pipeline_ctx, None, entity_key),
         })
     }
 
@@ -691,7 +750,7 @@ mod tests {
             &mut registry,
             pdata_sender_metrics(&pipeline_ctx, channel_entity_key),
             queue_depth,
-            Some(test_signal),
+            Some(test_attributor(&pipeline_ctx)),
         );
         sender
             .try_send(TestMessage {
@@ -804,7 +863,7 @@ mod tests {
             &mut registry,
             pdata_sender_metrics(&pipeline_ctx, sender_entity_key),
             queue_depth.clone(),
-            Some(test_signal),
+            Some(test_attributor(&pipeline_ctx)),
         );
         let mut receiver = LocalReceiver::mpsc_with_metrics(
             receiver,
@@ -812,7 +871,7 @@ mod tests {
             pdata_receiver_metrics(&pipeline_ctx, receiver_entity_key),
             1,
             queue_depth,
-            Some(test_signal),
+            Some(test_attributor(&pipeline_ctx)),
         );
 
         assert!(matches!(receiver.try_recv(), Err(RecvError::Empty)));
@@ -853,5 +912,104 @@ mod tests {
                 .get(),
             1
         );
+    }
+
+    /// Scenario: Messages without a semantic signal cross a PData channel: one
+    /// with a representation registered with the codec registry and two with
+    /// a representation that is not.
+    /// Guarantees: The sender and receiver count them on the registered
+    /// representation's bucket and the `other` bucket, and record no
+    /// signal-attributed series for them.
+    #[test]
+    fn channel_metrics_attribute_signal_less_messages_to_their_representation() {
+        let (pipeline_ctx, _) = test_pipeline_ctx_with_representation();
+        let representations = pipeline_ctx.representation_metrics();
+        let registered = PdataRepresentationId::new(TEST_REGISTERED_REPRESENTATION);
+        let unregistered = PdataRepresentationId::new("test.unregistered");
+        let mut registry = ChannelMetricsRegistry::default();
+        let (sender, receiver) = mpsc::Channel::new(4);
+        let sender_entity_key = pipeline_ctx.register_node_channel_entity(
+            "receiver:test".into(),
+            "out".into(),
+            ChannelKind::Pdata,
+            ChannelMode::Local,
+            ChannelType::Mpsc,
+            ChannelImplementation::Internal,
+        );
+        let receiver_entity_key = pipeline_ctx.register_node_channel_entity(
+            "receiver:test".into(),
+            "input".into(),
+            ChannelKind::Pdata,
+            ChannelMode::Local,
+            ChannelType::Mpsc,
+            ChannelImplementation::Internal,
+        );
+        let attributor = MetricAttributor::new(representation_subject, representations.clone());
+        let queue_depth = LocalChannelQueueDepth::default();
+        let sender = LocalSender::mpsc_with_metrics(
+            sender,
+            &mut registry,
+            pdata_sender_metrics(&pipeline_ctx, sender_entity_key),
+            queue_depth.clone(),
+            Some(attributor.clone()),
+        );
+        let mut receiver = LocalReceiver::mpsc_with_metrics(
+            receiver,
+            &mut registry,
+            pdata_receiver_metrics(&pipeline_ctx, receiver_entity_key),
+            4,
+            queue_depth,
+            Some(attributor),
+        );
+
+        for representation in [&registered, &unregistered, &unregistered] {
+            sender
+                .try_send(RepresentationMessage(representation.clone()))
+                .unwrap();
+            let _ = receiver.try_recv().unwrap();
+        }
+
+        let registered_bucket = representations.index_of(&registered).get();
+        let other_bucket = representations.index_of(&unregistered).get();
+        assert_ne!(registered_bucket, other_bucket);
+        let success = OutcomeAttributes {
+            outcome: Outcome::Success,
+        };
+        let signals = [SignalType::Logs, SignalType::Metrics, SignalType::Traces];
+
+        let handles = registry.into_handles();
+        let sender_handle = take_local_sender_handle(&handles);
+        let metrics = sender_handle.borrow();
+        let ChannelSenderMetricSets::Pdata(metrics) = &metrics.metrics else {
+            panic!("expected pdata sender metrics");
+        };
+        let sent = |bucket: usize| {
+            metrics.representations[bucket]
+                .messages
+                .get(success)
+                .messages
+                .get()
+        };
+        assert_eq!(sent(registered_bucket), 1);
+        assert_eq!(sent(other_bucket), 2);
+        for signal in signals {
+            let attributes = SignalOutcomeAttributes {
+                signal,
+                outcome: Outcome::Success,
+            };
+            assert_eq!(metrics.messages.get(attributes).messages.get(), 0);
+        }
+
+        let receiver_handle = take_local_receiver_handle(&handles);
+        let metrics = receiver_handle.borrow();
+        let ChannelReceiverMetricSets::Pdata(metrics) = &metrics.metrics else {
+            panic!("expected pdata receiver metrics");
+        };
+        assert_eq!(metrics.representations[registered_bucket].messages.get(), 1);
+        assert_eq!(metrics.representations[other_bucket].messages.get(), 2);
+        for signal in signals {
+            let attributes = SignalAttributes { signal };
+            assert_eq!(metrics.messages.get(attributes).messages.get(), 0);
+        }
     }
 }

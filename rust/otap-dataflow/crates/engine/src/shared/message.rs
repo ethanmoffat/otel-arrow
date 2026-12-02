@@ -9,8 +9,8 @@ use crate::channel_metrics::{
     ChannelSenderMetricsState, SharedChannelQueueDepth, SharedChannelReceiverMetricsHandle,
     SharedChannelSenderMetricsHandle,
 };
+use crate::representation_metrics::MetricAttributor;
 use otel_arrow_dfe_channel::error::{RecvError, SendError};
-use otel_arrow_dfe_config::SignalType;
 use std::sync::{Arc, Mutex};
 
 enum SharedSenderInner<T> {
@@ -24,7 +24,7 @@ pub struct SharedSender<T> {
     inner: SharedSenderInner<T>,
     metrics: Option<SharedChannelSenderMetricsHandle>,
     queue_depth: Option<SharedChannelQueueDepth>,
-    signal: Option<fn(&T) -> Option<SignalType>>,
+    attribution: Option<MetricAttributor<T>>,
 }
 
 impl<T> Clone for SharedSender<T> {
@@ -37,7 +37,7 @@ impl<T> Clone for SharedSender<T> {
             inner,
             metrics: self.metrics.clone(),
             queue_depth: self.queue_depth.clone(),
-            signal: self.signal,
+            attribution: self.attribution.clone(),
         }
     }
 }
@@ -49,7 +49,7 @@ impl<T> SharedSender<T> {
             inner: SharedSenderInner::Mpsc(sender),
             metrics: None,
             queue_depth: None,
-            signal: None,
+            attribution: None,
         }
     }
 
@@ -59,14 +59,14 @@ impl<T> SharedSender<T> {
         channel_metrics: &mut ChannelMetricsRegistry,
         metrics: ChannelSenderMetricSets,
         queue_depth: SharedChannelQueueDepth,
-        signal: Option<fn(&T) -> Option<SignalType>>,
+        attribution: Option<MetricAttributor<T>>,
     ) -> Self {
         let handle = Arc::new(Mutex::new(ChannelSenderMetricsState::new(metrics)));
         channel_metrics.register(ChannelMetricsHandle::SharedSender(handle.clone()));
         let mut sender = Self::mpsc(sender);
         sender.metrics = Some(handle);
         sender.queue_depth = Some(queue_depth);
-        sender.signal = signal;
+        sender.attribution = attribution;
         sender
     }
 
@@ -76,7 +76,7 @@ impl<T> SharedSender<T> {
             inner: SharedSenderInner::Mpmc(sender),
             metrics: None,
             queue_depth: None,
-            signal: None,
+            attribution: None,
         }
     }
 
@@ -86,14 +86,14 @@ impl<T> SharedSender<T> {
         channel_metrics: &mut ChannelMetricsRegistry,
         metrics: ChannelSenderMetricSets,
         queue_depth: SharedChannelQueueDepth,
-        signal: Option<fn(&T) -> Option<SignalType>>,
+        attribution: Option<MetricAttributor<T>>,
     ) -> Self {
         let handle = Arc::new(Mutex::new(ChannelSenderMetricsState::new(metrics)));
         channel_metrics.register(ChannelMetricsHandle::SharedSender(handle.clone()));
         let mut sender = Self::mpmc(sender);
         sender.metrics = Some(handle);
         sender.queue_depth = Some(queue_depth);
-        sender.signal = signal;
+        sender.attribution = attribution;
         sender
     }
 
@@ -102,7 +102,7 @@ impl<T> SharedSender<T> {
             inner,
             metrics,
             queue_depth,
-            signal,
+            attribution,
         } = self;
         match inner {
             SharedSenderInner::Mpsc(sender) => Ok(sender),
@@ -110,14 +110,17 @@ impl<T> SharedSender<T> {
                 inner: SharedSenderInner::Mpmc(sender),
                 metrics,
                 queue_depth,
-                signal,
+                attribution,
             }),
         }
     }
 
     /// Sends a message to the channel.
     pub async fn send(&self, msg: T) -> Result<(), SendError<T>> {
-        let signal = self.signal.and_then(|extract| extract(&msg));
+        let attribution = self
+            .attribution
+            .as_ref()
+            .and_then(|attributor| attributor.attribute(&msg));
         let result = match &self.inner {
             SharedSenderInner::Mpsc(sender) => {
                 sender.send(msg).await.map_err(|e| SendError::Closed(e.0))
@@ -137,12 +140,12 @@ impl<T> SharedSender<T> {
             && let Ok(mut metrics) = metrics.lock()
         {
             match &result {
-                Ok(()) => metrics.record_send_ok(signal),
+                Ok(()) => metrics.record_send_ok(attribution),
                 Err(SendError::Full(_)) => {
-                    metrics.record_send_error(signal, ChannelSendErrorType::Full);
+                    metrics.record_send_error(attribution, ChannelSendErrorType::Full);
                 }
                 Err(SendError::Closed(_)) => {
-                    metrics.record_send_error(signal, ChannelSendErrorType::Closed);
+                    metrics.record_send_error(attribution, ChannelSendErrorType::Closed);
                 }
             }
         }
@@ -152,7 +155,10 @@ impl<T> SharedSender<T> {
 
     /// Attempts to send a message to the channel without awaiting.
     pub fn try_send(&self, msg: T) -> Result<(), SendError<T>> {
-        let signal = self.signal.and_then(|extract| extract(&msg));
+        let attribution = self
+            .attribution
+            .as_ref()
+            .and_then(|attributor| attributor.attribute(&msg));
         let result = match &self.inner {
             SharedSenderInner::Mpsc(sender) => sender.try_send(msg).map_err(|e| match e {
                 tokio::sync::mpsc::error::TrySendError::Full(v) => SendError::Full(v),
@@ -173,12 +179,12 @@ impl<T> SharedSender<T> {
             && let Ok(mut metrics) = metrics.lock()
         {
             match &result {
-                Ok(()) => metrics.record_send_ok(signal),
+                Ok(()) => metrics.record_send_ok(attribution),
                 Err(SendError::Full(_)) => {
-                    metrics.record_send_error(signal, ChannelSendErrorType::Full);
+                    metrics.record_send_error(attribution, ChannelSendErrorType::Full);
                 }
                 Err(SendError::Closed(_)) => {
-                    metrics.record_send_error(signal, ChannelSendErrorType::Closed);
+                    metrics.record_send_error(attribution, ChannelSendErrorType::Closed);
                 }
             }
         }
@@ -197,7 +203,7 @@ pub struct SharedReceiver<T> {
     inner: SharedReceiverInner<T>,
     metrics: Option<SharedChannelReceiverMetricsHandle>,
     queue_depth: Option<SharedChannelQueueDepth>,
-    signal: Option<fn(&T) -> Option<SignalType>>,
+    attribution: Option<MetricAttributor<T>>,
 }
 
 impl<T> SharedReceiver<T> {
@@ -208,7 +214,7 @@ impl<T> SharedReceiver<T> {
             inner: SharedReceiverInner::Mpsc(receiver),
             metrics: None,
             queue_depth: None,
-            signal: None,
+            attribution: None,
         }
     }
 
@@ -219,7 +225,7 @@ impl<T> SharedReceiver<T> {
         metrics: ChannelReceiverMetricSets,
         capacity: u64,
         queue_depth: SharedChannelQueueDepth,
-        signal: Option<fn(&T) -> Option<SignalType>>,
+        attribution: Option<MetricAttributor<T>>,
     ) -> Self {
         let handle = Arc::new(Mutex::new(ChannelReceiverMetricsState::new(
             metrics,
@@ -230,7 +236,7 @@ impl<T> SharedReceiver<T> {
         let mut receiver = Self::mpsc(receiver);
         receiver.metrics = Some(handle);
         receiver.queue_depth = Some(queue_depth);
-        receiver.signal = signal;
+        receiver.attribution = attribution;
         receiver
     }
 
@@ -241,7 +247,7 @@ impl<T> SharedReceiver<T> {
             inner: SharedReceiverInner::Mpmc(receiver),
             metrics: None,
             queue_depth: None,
-            signal: None,
+            attribution: None,
         }
     }
 
@@ -252,7 +258,7 @@ impl<T> SharedReceiver<T> {
         metrics: ChannelReceiverMetricSets,
         capacity: u64,
         queue_depth: SharedChannelQueueDepth,
-        signal: Option<fn(&T) -> Option<SignalType>>,
+        attribution: Option<MetricAttributor<T>>,
     ) -> Self {
         let handle = Arc::new(Mutex::new(ChannelReceiverMetricsState::new(
             metrics,
@@ -263,7 +269,7 @@ impl<T> SharedReceiver<T> {
         let mut receiver = Self::mpmc(receiver);
         receiver.metrics = Some(handle);
         receiver.queue_depth = Some(queue_depth);
-        receiver.signal = signal;
+        receiver.attribution = attribution;
         receiver
     }
 
@@ -272,7 +278,7 @@ impl<T> SharedReceiver<T> {
             inner,
             metrics,
             queue_depth,
-            signal,
+            attribution,
         } = self;
         match inner {
             SharedReceiverInner::Mpsc(receiver) => Ok(receiver),
@@ -280,7 +286,7 @@ impl<T> SharedReceiver<T> {
                 inner: SharedReceiverInner::Mpmc(receiver),
                 metrics,
                 queue_depth,
-                signal,
+                attribution,
             }),
         }
     }
@@ -303,7 +309,11 @@ impl<T> SharedReceiver<T> {
             && let Ok(mut metrics) = metrics.lock()
             && let Ok(message) = &result
         {
-            metrics.record_recv_ok(self.signal.and_then(|extract| extract(message)));
+            metrics.record_recv_ok(
+                self.attribution
+                    .as_ref()
+                    .and_then(|attributor| attributor.attribute(message)),
+            );
         }
 
         result
@@ -331,7 +341,11 @@ impl<T> SharedReceiver<T> {
             && let Ok(mut metrics) = metrics.lock()
             && let Ok(message) = &result
         {
-            metrics.record_recv_ok(self.signal.and_then(|extract| extract(message)));
+            metrics.record_recv_ok(
+                self.attribution
+                    .as_ref()
+                    .and_then(|attributor| attributor.attribute(message)),
+            );
         }
 
         result

@@ -27,11 +27,13 @@ use crate::error::Error;
 use crate::forced_shutdown::ForcedShutdownTrigger;
 use crate::memory_limiter::MemoryPressureChanged;
 use crate::pipeline_metrics::PipelineMetricsMonitor;
+use crate::representation_metrics::{
+    MetricAttribution, RepresentationMetricRegistry, RepresentationNodeMetrics,
+};
 use crate::terminal_state::TerminalMetricsDeadline;
 use crate::{Interests, RequestOutcome, Unwindable};
 use otel_arrow_dfe_config::DeployedPipelineKey;
 use otel_arrow_dfe_config::MetricLevel;
-use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_config::policy::TelemetryPolicy;
 use otel_arrow_dfe_telemetry::common_attributes::{Outcome, SignalOutcomeAttributes};
 use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
@@ -183,6 +185,8 @@ pub(crate) struct NodeMetricHandles {
     pub(crate) output_size: Vec<MeasurementMetricSet<NodeOutputSizeMetrics>>,
     /// Completion-emission metrics for completions routed by the node.
     pub(crate) completion_emission: Option<CompletionEmissionMetricsHandle>,
+    /// Metrics for content without a semantic signal, indexed by representation bucket.
+    pub(crate) representations: Box<[RepresentationNodeMetrics]>,
 }
 
 pub(crate) fn report_node_metrics_with_handles(
@@ -214,6 +218,9 @@ pub(crate) fn report_node_metrics_with_handles(
         }
         for output_size in &mut handles.output_size {
             metrics_reporter.report_measurement(output_size)?;
+        }
+        for representation in &mut handles.representations {
+            representation.report(metrics_reporter)?;
         }
         if let Some(completion_emission) = &handles.completion_emission {
             let mut completion_emission = completion_emission
@@ -255,6 +262,9 @@ pub(crate) fn snapshot_node_metrics_with_handles(
         }
         for output_size in &mut handles.output_size {
             snapshots.extend(output_size.terminal_snapshots());
+        }
+        for representation in &mut handles.representations {
+            snapshots.extend(representation.terminal_snapshots());
         }
         if let Some(completion_emission) = &handles.completion_emission
             && let Some(snapshot) = completion_emission
@@ -305,6 +315,9 @@ impl Drop for NodeMetricHandles {
             let _ = self
                 .registry
                 .unregister_metric_set(output_size.metric_set_key());
+        }
+        for representation in self.representations.iter() {
+            representation.unregister(&self.registry);
         }
     }
 }
@@ -975,6 +988,8 @@ pub struct PipelineCompletionMsgDispatcher<PData> {
     pipeline_completion_msg_receiver: PipelineCompletionMsgReceiver<PData>,
     control_senders: ControlSenders<PData>,
     node_metric_handles: Rc<RefCell<Vec<Option<NodeMetricHandles>>>>,
+    /// Resolves the metric subject of unwound pdata to its attribution.
+    representation_metrics: RepresentationMetricRegistry,
     pending_sends: VecDeque<(usize, NodeControlMsg<PData>)>,
     completion_metrics: PipelineCompletionMetricsState,
     control_plane_metrics_flush_interval: Duration,
@@ -997,6 +1012,7 @@ impl<PData> PipelineCompletionMsgDispatcher<PData> {
             pipeline_completion_msg_receiver,
             control_senders,
             node_metric_handles,
+            representation_metrics: pipeline_context.representation_metrics(),
             pending_sends: VecDeque::new(),
             control_plane_metrics_flush_interval,
             completion_metrics: PipelineCompletionMetricsState::new(
@@ -1074,7 +1090,7 @@ impl<PData> PipelineCompletionMsgDispatcher<PData> {
         node_id: usize,
         interests: Interests,
         route: &RouteData,
-        signal: Option<SignalType>,
+        attribution: Option<MetricAttribution>,
         output_items: u32,
         input_items: u32,
         output_size: u64,
@@ -1082,15 +1098,38 @@ impl<PData> PipelineCompletionMsgDispatcher<PData> {
         outcome: RequestOutcome,
         now_ns: u64,
     ) {
+        self.completion_metrics
+            .set_pending_sends_buffered(self.pending_sends.len());
         let mut handles_guard = self.node_metric_handles.borrow_mut();
-        if let Some(Some(handles)) = handles_guard.get_mut(node_id)
-            && let Some(signal) = signal
-        {
-            let outcome = match outcome {
-                RequestOutcome::Success => Outcome::Success,
-                RequestOutcome::Failure => Outcome::Failure,
-                RequestOutcome::Refused => Outcome::Refused,
-            };
+        let Some(Some(handles)) = handles_guard.get_mut(node_id) else {
+            return;
+        };
+        let outcome = match outcome {
+            RequestOutcome::Success => Outcome::Success,
+            RequestOutcome::Failure => Outcome::Failure,
+            RequestOutcome::Refused => Outcome::Refused,
+        };
+        let completion_seconds = (interests.contains(Interests::NODE_COMPLETION_DURATION)
+            && route.entry_time_ns > 0
+            && now_ns > 0)
+            .then(|| {
+                Duration::from_nanos(now_ns.saturating_sub(route.entry_time_ns)).as_secs_f64()
+            });
+        let port = route.output_port_index as usize;
+        if let Some(MetricAttribution::Representation(index)) = attribution {
+            if let Some(metrics) = handles.representations.get_mut(index.get()) {
+                metrics.record_frame(
+                    interests,
+                    port,
+                    input_items,
+                    output_items,
+                    input_size,
+                    output_size,
+                    outcome,
+                    completion_seconds,
+                );
+            }
+        } else if let Some(MetricAttribution::Signal(signal)) = attribution {
             let attributes = SignalOutcomeAttributes { signal, outcome };
 
             if interests.contains(Interests::NODE_INPUT_METRICS)
@@ -1112,7 +1151,6 @@ impl<PData> PipelineCompletionMsgDispatcher<PData> {
                 input_size_metrics.with(attributes).size.add(input_size);
             }
 
-            let port = route.output_port_index as usize;
             if interests.contains(Interests::NODE_OUTPUT_METRICS)
                 && let Some(output) = handles.outputs.get_mut(port)
             {
@@ -1132,12 +1170,7 @@ impl<PData> PipelineCompletionMsgDispatcher<PData> {
                 output_size_metrics.with(attributes).size.add(output_size);
             }
 
-            if interests.contains(Interests::NODE_COMPLETION_DURATION)
-                && route.entry_time_ns > 0
-                && now_ns > 0
-            {
-                let duration =
-                    Duration::from_nanos(now_ns.saturating_sub(route.entry_time_ns)).as_secs_f64();
+            if let Some(duration) = completion_seconds {
                 if let Some(input_completion) = &mut handles.input_completion {
                     input_completion.with(attributes).duration.record(duration);
                 } else if let Some(output_completion) = handles.output_completion.get_mut(port) {
@@ -1145,8 +1178,6 @@ impl<PData> PipelineCompletionMsgDispatcher<PData> {
                 }
             }
         }
-        self.completion_metrics
-            .set_pending_sends_buffered(self.pending_sends.len());
     }
 }
 
@@ -1241,10 +1272,13 @@ impl<PData: Unwindable> PipelineCompletionMsgDispatcher<PData> {
         outcome: RequestOutcome,
         interest: Interests,
     ) -> (Option<(usize, RouteData)>, usize) {
-        // Signal is a pdata-level property (one per homogeneous batch) stored on
-        // the pdata context, so read it once and attribute every frame's
-        // per-signal item counts to it. It survives payload drop.
-        let signal = pdata.signal();
+        // The attribution is a pdata-level property (one signal per homogeneous
+        // batch, or the representation of content without a signal), so resolve
+        // it once and attribute every frame's metrics to it. It survives
+        // payload drop.
+        let attribution = pdata
+            .metric_subject()
+            .map(|subject| self.representation_metrics.attribute(subject));
         let mut unwind_depth = 0usize;
         loop {
             match pdata.pop_frame() {
@@ -1265,7 +1299,7 @@ impl<PData: Unwindable> PipelineCompletionMsgDispatcher<PData> {
                             frame.node_id,
                             frame.interests,
                             &frame.route,
-                            signal,
+                            attribution,
                             frame.output_items,
                             frame.input_items,
                             frame.output_size,
@@ -1382,6 +1416,7 @@ mod tests {
     use crate::shared::message::{SharedReceiver, SharedSender};
     use crate::testing::test_nodes;
     use otel_arrow_dfe_channel::error::RecvError;
+    use otel_arrow_dfe_config::SignalType;
     use otel_arrow_dfe_config::observed_state::{ObservedStateSettings, SendPolicy};
     use otel_arrow_dfe_config::{PipelineGroupId, PipelineId};
     use otel_arrow_dfe_state::store::ObservedStateStore;
@@ -2871,6 +2906,7 @@ mod tests {
     struct TestPData {
         frames: Vec<Frame>,
         signal: Option<SignalType>,
+        representation: Option<otel_arrow_dfe_pdata::PdataRepresentationId>,
     }
 
     impl TestPData {
@@ -2878,6 +2914,7 @@ mod tests {
             Self {
                 frames: Vec::new(),
                 signal: None,
+                representation: None,
             }
         }
 
@@ -2893,8 +2930,13 @@ mod tests {
         fn pop_frame(&mut self) -> Option<Frame> {
             self.frames.pop()
         }
-        fn signal(&self) -> Option<SignalType> {
-            self.signal
+        fn metric_subject(&self) -> Option<crate::representation_metrics::MetricSubject<'_>> {
+            use crate::representation_metrics::MetricSubject;
+            self.signal.map(MetricSubject::Signal).or_else(|| {
+                self.representation
+                    .as_ref()
+                    .map(MetricSubject::Representation)
+            })
         }
         fn drop_payload(&mut self) {}
     }
@@ -3099,6 +3141,7 @@ mod tests {
             output_items: vec![recv_output_items],
             output_size: vec![recv_output_size],
             completion_emission: None,
+            representations: Box::default(),
         });
         node_metric_handles[nodes[1].index] = Some(NodeMetricHandles {
             registry: registry.clone(),
@@ -3111,6 +3154,7 @@ mod tests {
             output_items: vec![proc_output_items],
             output_size: vec![proc_output_size],
             completion_emission: None,
+            representations: Box::default(),
         });
         node_metric_handles[nodes[2].index] = Some(NodeMetricHandles {
             registry: registry.clone(),
@@ -3123,6 +3167,7 @@ mod tests {
             output_items: Vec::new(),
             output_size: Vec::new(),
             completion_emission: None,
+            representations: Box::default(),
         });
 
         let telemetry_policy = TelemetryPolicy {
@@ -4252,6 +4297,111 @@ mod tests {
         );
     }
 
+    /// Scenario: A processor unwinds a frame for content without a semantic
+    /// signal whose representation is not registered, with input and output
+    /// message, item, and size measurements.
+    /// Guarantees: The frame is counted on the processor's `other`
+    /// representation sets, and none of the signal-attributed node sets
+    /// report a series for it.
+    #[test]
+    fn node_metrics_attribute_signal_less_frames_to_their_representation() {
+        use crate::representation_metrics::{MetricSubject, NodeRepresentationPlan};
+        use otel_arrow_dfe_telemetry::common_attributes::OutcomeAttributes;
+
+        let mut harness = setup_test_manager_with_metrics();
+        let processor_id = harness.nodes[1].index;
+        let channel = |id: &'static str, port: &'static str| {
+            harness.pipeline_context.register_node_channel_entity(
+                id.into(),
+                port.into(),
+                ChannelKind::Pdata,
+                ChannelMode::Local,
+                ChannelType::Mpsc,
+                ChannelImplementation::Internal,
+            )
+        };
+        let outputs = [channel("proc:out", "output")];
+        let plan = NodeRepresentationPlan {
+            input: Some(channel("proc:in", "input")),
+            outputs: &outputs,
+            input_counts: true,
+            input_completion: false,
+            output_counts: true,
+            output_completion: false,
+        };
+        let representations =
+            RepresentationNodeMetrics::register(&harness.pipeline_context, None, &plan);
+        harness.node_metric_handles.borrow_mut()[processor_id]
+            .as_mut()
+            .expect("processor metric handles")
+            .representations = representations;
+
+        let (_completion_tx, completion_rx) = pipeline_completion_msg_channel::<TestPData>(1);
+        let mut dispatcher = PipelineCompletionMsgDispatcher::new(
+            harness.pipeline_context.clone(),
+            completion_rx,
+            ControlSenders::new(),
+            harness.node_metric_handles.clone(),
+            harness.metrics_reporter.clone(),
+            TEST_CONTROL_PLANE_METRICS_FLUSH_INTERVAL,
+            harness.telemetry_policy.clone(),
+            TerminalMetricsDeadline::default(),
+        );
+        let registry = harness.pipeline_context.representation_metrics();
+        let unregistered = otel_arrow_dfe_pdata::PdataRepresentationId::new("test.unregistered");
+        dispatcher.record_frame_metrics(
+            processor_id,
+            Interests::NODE_INPUT_METRICS | Interests::NODE_OUTPUT_METRICS,
+            &RouteData::default(),
+            Some(registry.attribute(MetricSubject::Representation(&unregistered))),
+            5,
+            4,
+            50,
+            40,
+            RequestOutcome::Success,
+            0,
+        );
+
+        {
+            let handles = harness.node_metric_handles.borrow();
+            let other = &handles[processor_id]
+                .as_ref()
+                .expect("processor metric handles")
+                .representations[registry.index_of(&unregistered).get()];
+            let success = OutcomeAttributes {
+                outcome: Outcome::Success,
+            };
+            let input = other.input.as_ref().expect("input set").get(success);
+            assert_eq!(
+                (input.messages.get(), input.items.get(), input.size.get()),
+                (1, 4, 40)
+            );
+            let output = other.outputs[0].get(success);
+            assert_eq!(
+                (output.messages.get(), output.items.get(), output.size.get()),
+                (1, 5, 50)
+            );
+        }
+
+        report_node_metrics_with_handles(
+            &harness.node_metric_handles,
+            &mut harness.metrics_reporter,
+        )
+        .expect("node metric reporting should succeed");
+        let mut reported = 0;
+        while let Ok(snapshot) = harness.snapshot_rx.try_recv() {
+            reported += 1;
+            assert!(
+                !harness.key_labels.contains_key(&snapshot.key()),
+                "signal-attributed node set reported a series"
+            );
+        }
+        assert_eq!(
+            reported, 2,
+            "the input and output representation sets report"
+        );
+    }
+
     /// Scenario: one processor records successful logs and failed traces.
     /// Guarantees: input and output request and item snapshots retain distinct `signal` and `outcome` datapoint attributes.
     #[test]
@@ -4276,7 +4426,7 @@ mod tests {
             processor_id,
             interests,
             &route,
-            Some(SignalType::Logs),
+            Some(MetricAttribution::Signal(SignalType::Logs)),
             4,
             5,
             0,
@@ -4288,7 +4438,7 @@ mod tests {
             processor_id,
             interests,
             &route,
-            Some(SignalType::Traces),
+            Some(MetricAttribution::Signal(SignalType::Traces)),
             6,
             7,
             0,

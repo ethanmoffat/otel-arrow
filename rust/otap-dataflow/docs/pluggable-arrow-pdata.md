@@ -132,12 +132,37 @@ returns `CodecError::SingleSignalRequired` otherwise:
 - Processors that act on selected signals and forward everything else (for
   example the log parser, log sampling, temporal reaggregation, and transform
   processors) forward the message unchanged.
-- Metrics attributed by signal skip the message instead of counting it under a
-  guessed signal. This covers flow metrics, node item and outcome metrics,
-  channel metrics, and node-specific counters.
+- Node, PData channel, and flow metrics count the message by its
+  representation instead of a guessed signal, as described below.
+  Node-specific counters and `flow.dropped.items` skip it.
 
 Wiring validation already keeps pluggable Arrow content away from
 standard-only nodes, so for them this handling is a fail-closed backstop.
+
+### Representation-attributed metrics
+
+Node, channel, and flow metrics are attributed by a closed `signal` data-point
+attribute, which content without a semantic signal cannot use. The engine
+counts that content on separate metric-set entities instead:
+
+1. When a pipeline is built, the engine assigns one bucket to each Arrow
+   representation registered with the codec registry, plus an `other` bucket.
+   The list does not change while the pipeline runs.
+2. For each node channel and flow entity that has `channel.sender`,
+   `channel.receiver`, `node.input`, `node.output`, `node.completion`,
+   `flow.input`, `flow.output`, or `flow.compute` metrics, the engine registers
+   one entity per bucket. Each carries the original scope attributes plus
+   `pdata.representation`, set to the representation ID without its version,
+   or `other`.
+3. A message with an empty signal set is counted on the entity for its
+   representation's bucket. A representation that is not registered is counted
+   under `other`, so the attribute never takes an unbounded value.
+
+These metric sets keep the original metric names and units and have no `signal`
+attribute. Standard telemetry and pluggable content with one signal keep their
+`signal` attribution and are never counted here. Sets that never record a
+value are not exported, so a pipeline without such content emits nothing
+extra.
 
 ## Registration and conversion
 

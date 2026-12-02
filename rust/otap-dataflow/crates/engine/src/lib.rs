@@ -24,6 +24,9 @@ use crate::{
     node::{Node, NodeDefs, NodeId, NodeName, NodeType},
     processor::{ProcessorWrapper, validate_local_wakeup_requirements},
     receiver::ReceiverWrapper,
+    representation_metrics::{
+        MetricAttributor, RepresentationChannelSenderMetricSets, register_channel_receiver_metrics,
+    },
     runtime_pipeline::{PipeNode, RuntimePipeline},
     shared::message::{SharedReceiver, SharedSender},
 };
@@ -34,7 +37,6 @@ use context::NodeNameIndex;
 use context::PipelineContext;
 pub use linkme::distributed_slice;
 use otel_arrow_dfe_config::MetricLevel;
-use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_config::codecs::ResolvedCodecsConfig;
 use otel_arrow_dfe_config::{
     PipelineGroupId, PipelineId, PortName,
@@ -98,6 +100,7 @@ pub mod output_router;
 pub mod pipeline_ctrl;
 mod pipeline_metrics;
 pub mod process_duration;
+pub mod representation_metrics;
 mod route_admission;
 pub(crate) mod runtime;
 pub mod runtime_pipeline;
@@ -458,10 +461,13 @@ pub trait Unwindable {
     /// Remove and return the top frame.
     fn pop_frame(&mut self) -> Option<control::Frame>;
 
-    /// Signal type carried by the payload. Returns `None` when unknown or not
-    /// applicable. Implementations must keep this metadata available after
-    /// [`Unwindable::drop_payload`] so it remains readable during unwinding.
-    fn signal(&self) -> Option<SignalType>;
+    /// Returns what node, channel, and flow metrics attribute this message to:
+    /// its single semantic signal, or its representation when it carries no
+    /// semantic signal. Returns `None` when neither applies, e.g. for content
+    /// that carries several signals. Implementations must keep this metadata
+    /// available after [`Unwindable::drop_payload`] so it remains readable
+    /// during unwinding.
+    fn metric_subject(&self) -> Option<representation_metrics::MetricSubject<'_>>;
 
     /// Drop the retained payload unless RETURN_DATA is set.
     fn drop_payload(&mut self);
@@ -474,7 +480,7 @@ impl Unwindable for () {
     fn pop_frame(&mut self) -> Option<control::Frame> {
         None
     }
-    fn signal(&self) -> Option<SignalType> {
+    fn metric_subject(&self) -> Option<representation_metrics::MetricSubject<'_>> {
         None
     }
     fn drop_payload(&mut self) {}
@@ -487,7 +493,7 @@ impl Unwindable for String {
     fn pop_frame(&mut self) -> Option<control::Frame> {
         None
     }
-    fn signal(&self) -> Option<SignalType> {
+    fn metric_subject(&self) -> Option<representation_metrics::MetricSubject<'_>> {
         None
     }
     fn drop_payload(&mut self) {}
@@ -1645,6 +1651,12 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
         let channel_kind = ChannelKind::Pdata;
         let capacity = buffer_size.get() as u64;
 
+        let attributor = |ctx: &PipelineContext| {
+            Some(MetricAttributor::new(
+                <PData as Unwindable>::metric_subject,
+                ctx.representation_metrics(),
+            ))
+        };
         let register_sender_metrics = |ctx: &PipelineContext,
                                        telemetry: &NodeTelemetryHandle,
                                        entity_key| {
@@ -1655,6 +1667,11 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                     .register_measurement_metric_set_for_entity::<ChannelSenderFailureMetrics>(
                         entity_key,
                     ),
+                representations: RepresentationChannelSenderMetricSets::register(
+                    ctx,
+                    Some(telemetry),
+                    entity_key,
+                ),
             };
             for key in metrics.metric_set_keys() {
                 telemetry.track_metric_set(key);
@@ -1670,6 +1687,11 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                 ),
                 state: ctx
                     .register_metric_set_for_entity::<ChannelReceiverStateMetrics>(entity_key),
+                representations: register_channel_receiver_metrics(
+                    ctx,
+                    Some(telemetry),
+                    entity_key,
+                ),
             };
             for key in metrics.metric_set_keys() {
                 telemetry.track_metric_set(key);
@@ -1707,7 +1729,7 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                             channel_metrics,
                             sender_metrics,
                             queue_depth.clone(),
-                            Some(<PData as Unwindable>::signal),
+                            attributor(ctx),
                         );
                         pdata_senders.push(Sender::Shared(sender));
                     }
@@ -1732,7 +1754,7 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                                 receiver_metrics,
                                 capacity,
                                 queue_depth.clone(),
-                                Some(<PData as Unwindable>::signal),
+                                attributor(ctx),
                             );
                             Receiver::Shared(receiver)
                         })
@@ -1768,7 +1790,7 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                             channel_metrics,
                             sender_metrics,
                             queue_depth.clone(),
-                            Some(<PData as Unwindable>::signal),
+                            attributor(ctx),
                         );
                         pdata_senders.push(Sender::Shared(sender));
                     }
@@ -1791,7 +1813,7 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                         receiver_metrics,
                         capacity,
                         queue_depth,
-                        Some(<PData as Unwindable>::signal),
+                        attributor(ctx),
                     );
                     Ok((pdata_senders, vec![Receiver::Shared(pdata_receiver)]))
                 }
@@ -1825,7 +1847,7 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                             channel_metrics,
                             sender_metrics,
                             queue_depth.clone(),
-                            Some(<PData as Unwindable>::signal),
+                            attributor(ctx),
                         );
                         pdata_senders.push(Sender::Local(sender));
                     }
@@ -1850,7 +1872,7 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                                 receiver_metrics,
                                 capacity,
                                 queue_depth.clone(),
-                                Some(<PData as Unwindable>::signal),
+                                attributor(ctx),
                             );
                             Receiver::Local(receiver)
                         })
@@ -1887,7 +1909,7 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                             channel_metrics,
                             sender_metrics,
                             queue_depth.clone(),
-                            Some(<PData as Unwindable>::signal),
+                            attributor(ctx),
                         );
                         pdata_senders.push(Sender::Local(sender));
                     }
@@ -1910,7 +1932,7 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                         receiver_metrics,
                         capacity,
                         queue_depth,
-                        Some(<PData as Unwindable>::signal),
+                        attributor(ctx),
                     );
                     Ok((pdata_senders, vec![Receiver::Local(pdata_receiver)]))
                 }

@@ -30,14 +30,15 @@ use crate::local::processor as local;
 use crate::message::{Message, ProcessorInbox, Receiver, Sender};
 use crate::node::{Node, NodeId, NodeWithPDataReceiver, NodeWithPDataSender};
 use crate::node_local_scheduler::NodeLocalSchedulerHandle;
+use crate::representation_metrics::{MetricSubject, RepresentationFlowMetrics};
 use crate::runtime_services::PipelineRuntimeServices;
 use crate::shared::message::{SharedReceiver, SharedSender};
 use crate::shared::processor as shared;
 use crate::terminal_state::TerminalMetricsDeadline;
 use otel_arrow_dfe_channel::error::SendError;
 use otel_arrow_dfe_channel::mpsc;
+use otel_arrow_dfe_config::PortName;
 use otel_arrow_dfe_config::node::NodeUserConfig;
-use otel_arrow_dfe_config::{PortName, SignalType};
 use otel_arrow_dfe_telemetry::metrics::MeasurementMetricSet;
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
 use std::collections::HashMap;
@@ -62,19 +63,22 @@ pub trait FlowMetricEffectHandler {
     fn take_elapsed_since_send_marker_ns(&self) -> u64;
     /// Record a complete flow_metric transit total (nanoseconds) into the
     /// stop node's local accumulator.
-    fn record_flow_duration(&self, signal: SignalType, total: u64);
+    ///
+    /// Each `record_flow_*` method attributes the observation to the subject's
+    /// signal, or to its representation when the content has no signal.
+    fn record_flow_duration(&self, subject: MetricSubject<'_>, total: u64);
     /// Record input items into the start node's local accumulator.
-    fn record_flow_input_items(&self, signal: SignalType, items: u64);
+    fn record_flow_input_items(&self, subject: MetricSubject<'_>, items: u64);
     /// Record a message entering the flow.
-    fn record_flow_input_message(&self, signal: SignalType);
+    fn record_flow_input_message(&self, subject: MetricSubject<'_>);
     /// Record logical payload bytes entering the flow.
-    fn record_flow_input_size(&self, signal: SignalType, size: u64);
+    fn record_flow_input_size(&self, subject: MetricSubject<'_>, size: u64);
     /// Record output items into the stop node's local accumulator.
-    fn record_flow_output_items(&self, signal: SignalType, items: u64);
+    fn record_flow_output_items(&self, subject: MetricSubject<'_>, items: u64);
     /// Record a message leaving the flow.
-    fn record_flow_output_message(&self, signal: SignalType);
+    fn record_flow_output_message(&self, subject: MetricSubject<'_>);
     /// Record logical payload bytes leaving the flow.
-    fn record_flow_output_size(&self, signal: SignalType, size: u64);
+    fn record_flow_output_size(&self, subject: MetricSubject<'_>, size: u64);
 }
 
 /// Per-`PData` hooks straddling a processor's `process()` call: an
@@ -606,6 +610,7 @@ impl<PData> ProcessorWrapper<PData> {
         flow_output_message_metric: Option<MeasurementMetricSet<FlowOutputMessageMetrics>>,
         flow_output_size_metric: Option<MeasurementMetricSet<FlowOutputSizeMetrics>>,
         flow_dropped_items_metric: Option<MeasurementMetricSet<FlowDroppedItemsMetrics>>,
+        flow_representation_metrics: Option<RepresentationFlowMetrics>,
         flow_metrics_active: bool,
         flow_needs_timing: bool,
         terminal_metrics_deadline: TerminalMetricsDeadline,
@@ -651,6 +656,7 @@ impl<PData> ProcessorWrapper<PData> {
                         flow_metrics_active,
                         flow_needs_timing,
                     );
+                    effect_handler.set_flow_representation_metrics(flow_representation_metrics);
 
                     // Preserve the first processing error so final metric
                     // collection can run before the error is returned.
@@ -742,6 +748,7 @@ impl<PData> ProcessorWrapper<PData> {
                         flow_metrics_active,
                         flow_needs_timing,
                     );
+                    effect_handler.set_flow_representation_metrics(flow_representation_metrics);
 
                     // Preserve the first processing error so final metric
                     // collection can run before the error is returned.
@@ -983,6 +990,7 @@ mod tests {
     use crate::processor::{
         Error, ProcessorRuntimeRequirements, ProcessorWrapper, validate_local_wakeup_requirements,
     };
+    use crate::representation_metrics::MetricSubject;
     use crate::shared::message::{SharedReceiver, SharedSender};
     use crate::shared::processor as shared;
     use crate::testing::processor::TestRuntime;
@@ -1237,8 +1245,11 @@ mod tests {
                 .saturating_add(handler.take_elapsed_since_send_marker_ns());
 
             if handler.is_flow_end() && self.flow_metric_active && self.flow_compute_ns > 0 {
-                handler.record_flow_duration(SignalType::Logs, self.flow_compute_ns);
-                handler.record_flow_output_items(SignalType::Logs, 1);
+                handler.record_flow_duration(
+                    MetricSubject::Signal(SignalType::Logs),
+                    self.flow_compute_ns,
+                );
+                handler.record_flow_output_items(MetricSubject::Signal(SignalType::Logs), 1);
                 self.flow_compute_ns = 0;
                 self.flow_metric_active = false;
             }
@@ -1249,7 +1260,7 @@ mod tests {
             handler: &H,
         ) {
             if handler.is_flow_start() {
-                handler.record_flow_input_items(SignalType::Logs, 1);
+                handler.record_flow_input_items(MetricSubject::Signal(SignalType::Logs), 1);
             }
         }
     }
@@ -1386,6 +1397,122 @@ mod tests {
         assert!(metrics_rx.try_recv().is_err());
     }
 
+    /// Scenario: A node that starts and ends a flow with input items and
+    /// duration configured records content without a semantic signal: one
+    /// message with a registered representation and one with an unregistered
+    /// representation.
+    /// Guarantees: The measurements are reported on the flow's representation
+    /// sets for the registered ID and for `other`, and the signal-attributed
+    /// flow sets report nothing.
+    #[test]
+    fn flow_metrics_attribute_signal_less_content_to_its_representation() {
+        use crate::processor::FlowMetricEffectHandler;
+        use crate::representation_metrics::{
+            RepresentationFlowMetrics, RepresentationFlowSets, TEST_REGISTERED_REPRESENTATION,
+            test_pipeline_ctx_with_representation,
+        };
+        use otel_arrow_dfe_config::policy::DistributionTier;
+        use otel_arrow_dfe_pdata::PdataRepresentationId;
+        use otel_arrow_dfe_telemetry::metrics::MetricSet;
+
+        let (pipeline_ctx, _) = test_pipeline_ctx_with_representation();
+        let representations = pipeline_ctx.representation_metrics();
+        let registered = PdataRepresentationId::new(TEST_REGISTERED_REPRESENTATION);
+        let unregistered = PdataRepresentationId::new("test.unregistered");
+        let entity_key = pipeline_ctx
+            .metrics_registry()
+            .register_entity(FlowAttributeSet::default());
+        let registrar = pipeline_ctx.metric_set_registrar_for_entity(entity_key);
+        let input_items_metric = FlowInputItemsMetrics::register(&registrar);
+        let duration_metric = FlowDurationNormalMetrics::register(&registrar);
+        let signal_keys = [
+            input_items_metric.metric_set_key(),
+            duration_metric.metric_set_key(),
+        ];
+        let sets = RepresentationFlowSets::register(
+            &pipeline_ctx,
+            entity_key,
+            true,
+            false,
+            Some(DistributionTier::Normal),
+        );
+        let input_keys: Vec<_> = sets
+            .input
+            .iter()
+            .flatten()
+            .map(MetricSet::metric_set_key)
+            .collect();
+        let (metrics_rx, metrics_reporter) =
+            otel_arrow_dfe_telemetry::reporter::MetricsReporter::create_new_and_receiver(8);
+        let mut handler = local::EffectHandler::<TestMsg>::new(
+            test_node("proc"),
+            std::collections::HashMap::new(),
+            None,
+            metrics_reporter,
+            crate::testing::test_pipeline_runtime_services(),
+        );
+        handler.set_flow_roles(
+            true,
+            true,
+            None,
+            Some(input_items_metric),
+            None,
+            Some(duration_metric.into()),
+            None,
+            None,
+            None,
+            None,
+            true,
+            true,
+        );
+        handler.set_flow_representation_metrics(RepresentationFlowMetrics::for_node(
+            representations.clone(),
+            sets.input,
+            sets.output,
+            sets.duration,
+        ));
+
+        FlowMetricEffectHandler::record_flow_input_items(
+            &handler,
+            MetricSubject::Representation(&registered),
+            3,
+        );
+        FlowMetricEffectHandler::record_flow_input_items(
+            &handler,
+            MetricSubject::Representation(&unregistered),
+            4,
+        );
+        FlowMetricEffectHandler::record_flow_duration(
+            &handler,
+            MetricSubject::Representation(&registered),
+            10,
+        );
+        handler.report_flow_metrics();
+
+        let mut input_items = std::collections::HashMap::new();
+        let mut durations = 0;
+        while let Ok(snapshot) = metrics_rx.try_recv() {
+            assert!(!signal_keys.contains(&snapshot.key()));
+            if let Some(bucket) = input_keys.iter().position(|key| *key == snapshot.key()) {
+                let [_, MetricValue::U64(items), _] = snapshot.get_metrics() else {
+                    panic!("expected flow input messages, items, and size");
+                };
+                let _ = input_items.insert(bucket, *items);
+            } else if let [MetricValue::Distribution(duration)] = snapshot.get_metrics() {
+                assert_eq!(duration.summary().0, 1);
+                durations += 1;
+            }
+        }
+        assert_eq!(
+            input_items,
+            std::collections::HashMap::from([
+                (representations.index_of(&registered).get(), 3),
+                (representations.index_of(&unregistered).get(), 4),
+            ])
+        );
+        assert_eq!(durations, 1);
+    }
+
     #[test]
     fn flow_decision_node_reports_dropped() {
         let (pipeline_ctx, _) = crate::testing::test_pipeline_ctx();
@@ -1509,6 +1636,7 @@ mod tests {
                         None,
                         Some(duration_metric_set.into()),
                         Some(outgoing_metric_set),
+                        None,
                         None,
                         None,
                         None,
@@ -1694,6 +1822,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             None,
             None,
             None,
@@ -1927,6 +2056,7 @@ mod tests {
                 false,
                 None,
                 Some(input_metric),
+                None,
                 None,
                 None,
                 None,
@@ -2177,6 +2307,7 @@ mod tests {
                 None,               // output messages
                 None,               // output size
                 None,               // dropped items
+                None,               // representation metrics
                 true,
                 false,
                 crate::terminal_state::TerminalMetricsDeadline::default(),

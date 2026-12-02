@@ -9,9 +9,9 @@ use crate::channel_metrics::{
     ChannelSenderMetricsState, LocalChannelQueueDepth, LocalChannelReceiverMetricsHandle,
     LocalChannelSenderMetricsHandle,
 };
+use crate::representation_metrics::MetricAttributor;
 use otel_arrow_dfe_channel::error::{RecvError, SendError};
 use otel_arrow_dfe_channel::{mpmc, mpsc};
-use otel_arrow_dfe_config::SignalType;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -26,7 +26,7 @@ pub struct LocalSender<T> {
     inner: LocalSenderInner<T>,
     metrics: Option<LocalChannelSenderMetricsHandle>,
     queue_depth: Option<LocalChannelQueueDepth>,
-    signal: Option<fn(&T) -> Option<SignalType>>,
+    attribution: Option<MetricAttributor<T>>,
 }
 
 impl<T> Clone for LocalSender<T> {
@@ -39,7 +39,7 @@ impl<T> Clone for LocalSender<T> {
             inner,
             metrics: self.metrics.clone(),
             queue_depth: self.queue_depth.clone(),
-            signal: self.signal,
+            attribution: self.attribution.clone(),
         }
     }
 }
@@ -51,7 +51,7 @@ impl<T> LocalSender<T> {
             inner: LocalSenderInner::Mpsc(sender),
             metrics: None,
             queue_depth: None,
-            signal: None,
+            attribution: None,
         }
     }
 
@@ -61,14 +61,14 @@ impl<T> LocalSender<T> {
         channel_metrics: &mut ChannelMetricsRegistry,
         metrics: ChannelSenderMetricSets,
         queue_depth: LocalChannelQueueDepth,
-        signal: Option<fn(&T) -> Option<SignalType>>,
+        attribution: Option<MetricAttributor<T>>,
     ) -> Self {
         let handle = Rc::new(RefCell::new(ChannelSenderMetricsState::new(metrics)));
         channel_metrics.register(ChannelMetricsHandle::LocalSender(handle.clone()));
         let mut sender = Self::mpsc(sender);
         sender.metrics = Some(handle);
         sender.queue_depth = Some(queue_depth);
-        sender.signal = signal;
+        sender.attribution = attribution;
         sender
     }
 
@@ -78,7 +78,7 @@ impl<T> LocalSender<T> {
             inner: LocalSenderInner::Mpmc(sender),
             metrics: None,
             queue_depth: None,
-            signal: None,
+            attribution: None,
         }
     }
 
@@ -88,14 +88,14 @@ impl<T> LocalSender<T> {
         channel_metrics: &mut ChannelMetricsRegistry,
         metrics: ChannelSenderMetricSets,
         queue_depth: LocalChannelQueueDepth,
-        signal: Option<fn(&T) -> Option<SignalType>>,
+        attribution: Option<MetricAttributor<T>>,
     ) -> Self {
         let handle = Rc::new(RefCell::new(ChannelSenderMetricsState::new(metrics)));
         channel_metrics.register(ChannelMetricsHandle::LocalSender(handle.clone()));
         let mut sender = Self::mpmc(sender);
         sender.metrics = Some(handle);
         sender.queue_depth = Some(queue_depth);
-        sender.signal = signal;
+        sender.attribution = attribution;
         sender
     }
 
@@ -104,7 +104,7 @@ impl<T> LocalSender<T> {
             inner,
             metrics,
             queue_depth,
-            signal,
+            attribution,
         } = self;
         match inner {
             LocalSenderInner::Mpsc(sender) => Ok(sender),
@@ -112,14 +112,17 @@ impl<T> LocalSender<T> {
                 inner: LocalSenderInner::Mpmc(sender),
                 metrics,
                 queue_depth,
-                signal,
+                attribution,
             }),
         }
     }
 
     /// Sends a message to the channel.
     pub async fn send(&self, msg: T) -> Result<(), SendError<T>> {
-        let signal = self.signal.and_then(|extract| extract(&msg));
+        let attribution = self
+            .attribution
+            .as_ref()
+            .and_then(|attributor| attributor.attribute(&msg));
         let result = match &self.inner {
             LocalSenderInner::Mpsc(sender) => sender.send_async(msg).await,
             LocalSenderInner::Mpmc(sender) => sender.send_async(msg).await,
@@ -134,12 +137,12 @@ impl<T> LocalSender<T> {
             && let Ok(mut metrics) = metrics.try_borrow_mut()
         {
             match &result {
-                Ok(()) => metrics.record_send_ok(signal),
+                Ok(()) => metrics.record_send_ok(attribution),
                 Err(SendError::Full(_)) => {
-                    metrics.record_send_error(signal, ChannelSendErrorType::Full);
+                    metrics.record_send_error(attribution, ChannelSendErrorType::Full);
                 }
                 Err(SendError::Closed(_)) => {
-                    metrics.record_send_error(signal, ChannelSendErrorType::Closed);
+                    metrics.record_send_error(attribution, ChannelSendErrorType::Closed);
                 }
             }
         }
@@ -149,7 +152,10 @@ impl<T> LocalSender<T> {
 
     /// Attempts to send a message without awaiting.
     pub fn try_send(&self, msg: T) -> Result<(), SendError<T>> {
-        let signal = self.signal.and_then(|extract| extract(&msg));
+        let attribution = self
+            .attribution
+            .as_ref()
+            .and_then(|attributor| attributor.attribute(&msg));
         let result = match &self.inner {
             LocalSenderInner::Mpsc(sender) => sender.send(msg),
             LocalSenderInner::Mpmc(sender) => sender.send(msg),
@@ -164,12 +170,12 @@ impl<T> LocalSender<T> {
             && let Ok(mut metrics) = metrics.try_borrow_mut()
         {
             match &result {
-                Ok(()) => metrics.record_send_ok(signal),
+                Ok(()) => metrics.record_send_ok(attribution),
                 Err(SendError::Full(_)) => {
-                    metrics.record_send_error(signal, ChannelSendErrorType::Full);
+                    metrics.record_send_error(attribution, ChannelSendErrorType::Full);
                 }
                 Err(SendError::Closed(_)) => {
-                    metrics.record_send_error(signal, ChannelSendErrorType::Closed);
+                    metrics.record_send_error(attribution, ChannelSendErrorType::Closed);
                 }
             }
         }
@@ -188,7 +194,7 @@ pub struct LocalReceiver<T> {
     inner: LocalReceiverInner<T>,
     metrics: Option<LocalChannelReceiverMetricsHandle>,
     queue_depth: Option<LocalChannelQueueDepth>,
-    signal: Option<fn(&T) -> Option<SignalType>>,
+    attribution: Option<MetricAttributor<T>>,
 }
 
 impl<T> LocalReceiver<T> {
@@ -199,7 +205,7 @@ impl<T> LocalReceiver<T> {
             inner: LocalReceiverInner::Mpsc(receiver),
             metrics: None,
             queue_depth: None,
-            signal: None,
+            attribution: None,
         }
     }
 
@@ -210,7 +216,7 @@ impl<T> LocalReceiver<T> {
         metrics: ChannelReceiverMetricSets,
         capacity: u64,
         queue_depth: LocalChannelQueueDepth,
-        signal: Option<fn(&T) -> Option<SignalType>>,
+        attribution: Option<MetricAttributor<T>>,
     ) -> Self {
         let handle = Rc::new(RefCell::new(ChannelReceiverMetricsState::new(
             metrics,
@@ -221,7 +227,7 @@ impl<T> LocalReceiver<T> {
         let mut receiver = Self::mpsc(receiver);
         receiver.metrics = Some(handle);
         receiver.queue_depth = Some(queue_depth);
-        receiver.signal = signal;
+        receiver.attribution = attribution;
         receiver
     }
 
@@ -232,7 +238,7 @@ impl<T> LocalReceiver<T> {
             inner: LocalReceiverInner::Mpmc(receiver),
             metrics: None,
             queue_depth: None,
-            signal: None,
+            attribution: None,
         }
     }
 
@@ -243,7 +249,7 @@ impl<T> LocalReceiver<T> {
         metrics: ChannelReceiverMetricSets,
         capacity: u64,
         queue_depth: LocalChannelQueueDepth,
-        signal: Option<fn(&T) -> Option<SignalType>>,
+        attribution: Option<MetricAttributor<T>>,
     ) -> Self {
         let handle = Rc::new(RefCell::new(ChannelReceiverMetricsState::new(
             metrics,
@@ -254,7 +260,7 @@ impl<T> LocalReceiver<T> {
         let mut receiver = Self::mpmc(receiver);
         receiver.metrics = Some(handle);
         receiver.queue_depth = Some(queue_depth);
-        receiver.signal = signal;
+        receiver.attribution = attribution;
         receiver
     }
 
@@ -263,7 +269,7 @@ impl<T> LocalReceiver<T> {
             inner,
             metrics,
             queue_depth,
-            signal,
+            attribution,
         } = self;
         match inner {
             LocalReceiverInner::Mpsc(receiver) => Ok(receiver),
@@ -271,7 +277,7 @@ impl<T> LocalReceiver<T> {
                 inner: LocalReceiverInner::Mpmc(receiver),
                 metrics,
                 queue_depth,
-                signal,
+                attribution,
             }),
         }
     }
@@ -293,7 +299,11 @@ impl<T> LocalReceiver<T> {
             && let Ok(mut metrics) = metrics.try_borrow_mut()
             && let Ok(message) = &result
         {
-            metrics.record_recv_ok(self.signal.and_then(|extract| extract(message)));
+            metrics.record_recv_ok(
+                self.attribution
+                    .as_ref()
+                    .and_then(|attributor| attributor.attribute(message)),
+            );
         }
 
         result
@@ -316,7 +326,11 @@ impl<T> LocalReceiver<T> {
             && let Ok(mut metrics) = metrics.try_borrow_mut()
             && let Ok(message) = &result
         {
-            metrics.record_recv_ok(self.signal.and_then(|extract| extract(message)));
+            metrics.record_recv_ok(
+                self.attribution
+                    .as_ref()
+                    .and_then(|attributor| attributor.attribute(message)),
+            );
         }
 
         result

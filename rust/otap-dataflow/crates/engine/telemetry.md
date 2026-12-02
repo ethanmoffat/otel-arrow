@@ -212,6 +212,26 @@ rejected, after a downstream NACK, or when an operation is retried. Use channel
 metrics for transport health and node metrics for the eventual processing
 result.
 
+### Metrics for content without a semantic signal
+
+Pluggable Arrow content can carry an empty semantic signal set, so it has no
+`signal` value. The `channel.sender`, `channel.receiver`, `node.input`,
+`node.output`, `node.completion`, `flow.input`, `flow.output`, and
+`flow.compute` metrics count it on separate metric-set entities instead. These
+use the same metric names and units, have no `signal` datapoint attribute, and
+carry the scope attributes of the entity they mirror plus
+`pdata.representation`. Their attribute set is named after the mirrored one
+with a `.representation` suffix.
+
+`pdata.representation` is the ID, without version, of an Arrow representation
+registered with the codec registry, or `other` for any other representation.
+The engine builds this list once per pipeline when the pipeline is built, so
+the attribute has a bounded set of values. It registers one entity per value
+for every node channel and flow that has these metrics, but sets that never
+record a value are not exported. Standard telemetry and pluggable content with
+one signal keep their `signal` attribution. Node-specific counters and
+`flow.dropped.items` do not count content without a semantic signal.
+
 ## Logs
 
 | Event name | Level | Description | Produced in file |
