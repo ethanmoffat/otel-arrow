@@ -35,5 +35,9 @@ Note that commits ported from the prototype fork (`mdrakiburrahman/otel-arrow`) 
 | G2 | Quiver fencing of a previous data directory owner, including late writes (#3455) | Upstream-8 | none (new); abcaf1a7 (follow-up) | 80f24f4a, 165a85ea | | |
 | G3 | `durable_buffer` storage directory handoff during a live `replace` | Upstream-8 | none (new) | e362fa1d | | |
 | Q7 | Quiver ingest benchmark budget matches engine configuration | none (benchmark fix) | 1a4623a8 | 2774dd35 | [#4816](https://github.com/open-telemetry/otel-arrow/pull/4816) | 30f0fc04 |
+| R5 | Multi-batch Arrow tables and representation metadata | Upstream-2 | none (new) | 93f66e6f | | |
+| R6 | Semantic signal sets for Arrow representations | Upstream-2 | none (new) | 2088da5e, 1f8a47e7, a45d7e74 | | |
 
 Q4 stays on this branch until an upstream consumer exists.
+
+R6 does not count content without a semantic signal in flow, node or channel metrics. A reference implementation of representation-attributed metrics is kept off this branch on `arrowcol/reference/representation-metrics` (3732a803) until the metrics design is settled upstream.
