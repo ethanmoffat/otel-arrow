@@ -346,11 +346,14 @@ impl PdataArrowRecordSet {
 
     /// Creates a validated pluggable Arrow record set without metadata.
     ///
-    /// `root_items` is the format-defined item count across all tables and
-    /// all of their batches.
+    /// `signals` is the record set's semantic signal set: a single
+    /// [`SignalType`] for content with standard telemetry meaning, or
+    /// [`SignalSet::empty()`] for a representation whose contract carries no
+    /// semantic signal. `root_items` is the format-defined item count across
+    /// all tables and all of their batches.
     pub fn new(
         representation: PdataRepresentation,
-        signal: SignalType,
+        signals: impl Into<SignalSet>,
         root_items: usize,
         tables: impl IntoIterator<Item = PdataArrowTable>,
     ) -> Result<Self, RepresentationError> {
@@ -366,7 +369,7 @@ impl PdataArrowRecordSet {
 
         Ok(Self {
             representation,
-            signals: SignalSet::single(signal),
+            signals: signals.into(),
             root_items,
             tables: table_map,
             metadata: Bytes::new(),
@@ -850,5 +853,34 @@ mod tests {
         let (_, _, _, tables, metadata) = taken.into_parts();
         assert_eq!(tables[0].batches().len(), 13);
         assert_eq!(metadata.as_ptr(), cloned.metadata().as_ptr());
+    }
+
+    /// Scenario: Record sets are built with an empty semantic signal set and
+    /// with a single signal, and the empty one has its payload taken.
+    /// Guarantees: The empty set reports no single signal and the single-signal
+    /// set reports its signal; taking the payload keeps the empty set instead
+    /// of assigning a signal.
+    #[test]
+    fn record_set_carries_its_semantic_signal_set() {
+        let mut empty = PdataArrowRecordSet::new(
+            representation(),
+            SignalSet::empty(),
+            3,
+            [table(7, "example.logs.root", 1)],
+        )
+        .expect("valid record set without signals");
+        assert!(empty.semantic_signals().is_empty());
+        assert_eq!(empty.single_signal(), None);
+
+        let taken = empty.take_payload();
+        assert!(empty.semantic_signals().is_empty());
+        let (_, signals, root_items, _, _) = taken.into_parts();
+        assert!(signals.is_empty());
+        assert_eq!(root_items, 3);
+
+        let logs = PdataArrowRecordSet::new(representation(), SignalType::Logs, 0, [])
+            .expect("valid logs record set");
+        assert_eq!(logs.semantic_signals(), SignalSet::single(SignalType::Logs));
+        assert_eq!(logs.single_signal(), Some(SignalType::Logs));
     }
 }

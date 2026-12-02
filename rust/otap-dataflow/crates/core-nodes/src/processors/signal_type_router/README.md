@@ -77,6 +77,13 @@ selected-route admission.
 If neither the signal-specific named port nor a default output exists, the
 message is dropped with the historical routing-failure behavior.
 
+Routing needs exactly one semantic signal. A pluggable Arrow message whose
+representation carries no semantic signal (an empty signal set) has no named
+port, and the router does not fall back to the default output for it. It is
+refused with a permanent NACK with `cause = Refused`, carrying the original
+message, and no routing metric is recorded for it because those metrics are
+attributed by signal.
+
 ## Selected-Route Admission
 
 Once an output route has been selected, the router never awaits the downstream
@@ -135,6 +142,9 @@ Selected-route NACKs include a machine-readable `NackCause`:
 - `RouteFull`
 - `RouteClosed`
 - `NodeShutdown`
+
+A message without exactly one semantic signal is refused with a permanent NACK
+with `cause = Refused`.
 
 ## Telemetry
 

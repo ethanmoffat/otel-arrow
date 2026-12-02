@@ -1053,7 +1053,48 @@ mod tests {
         ] {
             assert_eq!(payload.semantic_signals(), SignalSet::single(signal));
             assert_eq!(payload.single_signal(), Some(signal));
+            assert_eq!(payload.require_single_signal().ok(), Some(signal));
         }
+    }
+
+    /// Scenario: A pluggable Arrow record set without semantic signals is
+    /// wrapped as a payload, its payload is taken, and it is encoded as OTLP.
+    /// Guarantees: The payload and its emptied remainder report an empty set
+    /// and no single signal, and consumers that need one signal get a typed
+    /// error naming the representation instead of an assumed signal.
+    #[test]
+    fn empty_signal_set_payload_has_no_single_signal() {
+        let (representation, _, root_items, tables, _) =
+            pdata_arrow_records(TEST_ARROW_REPRESENTATION).into_parts();
+        let records =
+            PdataArrowRecordSet::new(representation, SignalSet::empty(), root_items, tables)
+                .expect("valid record set without signals");
+        let mut payload = PdataPayload::from_pdata_arrow(records);
+
+        assert!(payload.semantic_signals().is_empty());
+        assert_eq!(payload.single_signal(), None);
+        assert!(matches!(
+            payload.require_single_signal(),
+            Err(CodecError::SingleSignalRequired { representation, signals })
+                if representation == TEST_ARROW_REPRESENTATION && signals.is_empty()
+        ));
+
+        let service = CodecService::new().expect("valid built-in registry");
+        let plan = EncodingPlan::resolve(
+            service.registry(),
+            &PdataEncoding::OTLP,
+            EncodePolicy::default(),
+        )
+        .expect("OTLP encoding plan");
+        assert!(matches!(
+            payload.encode_bytes(&service, &plan),
+            Err(CodecError::SingleSignalRequired { .. })
+        ));
+        assert!(payload.pdata_arrow_ref().is_some());
+
+        let taken = payload.take_payload();
+        assert!(payload.semantic_signals().is_empty());
+        assert!(taken.semantic_signals().is_empty());
     }
 
     /// Scenario: An OTAP-only caller requests native conversion for a pluggable

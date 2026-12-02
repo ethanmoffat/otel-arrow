@@ -2318,6 +2318,84 @@ mod test {
         assert!(!pdata.has_active_flow_metric());
     }
 
+    fn empty_signal_set_pdata() -> OtapPdata {
+        let records = otel_arrow_dfe_pdata::PdataArrowRecordSet::new(
+            otel_arrow_dfe_pdata::PdataRepresentation::new(
+                otel_arrow_dfe_pdata::PdataRepresentationId::new("test.unsignaled"),
+                otel_arrow_dfe_pdata::RepresentationVersion::new(1, 0),
+            ),
+            SignalSet::empty(),
+            3,
+            [],
+        )
+        .expect("valid record set without signals");
+        OtapPdata::new(Context::default(), OtapPayload::from_pdata_arrow(records))
+    }
+
+    /// Scenario: Pdata with an empty semantic signal set crosses the start and
+    /// end boundaries of an active flow, with every flow measurement enabled.
+    /// Guarantees: No flow message, item, size, or duration measurement is
+    /// recorded, so nothing is attributed to a guessed signal, and the flow
+    /// compute state is still cleared at the end boundary.
+    #[test]
+    fn flow_hooks_skip_pdata_without_a_signal() {
+        let mut pdata = empty_signal_set_pdata();
+        assert_eq!(pdata.single_signal(), None);
+
+        let start_handler = FakeFlowMetricHandler::start(5);
+        pdata.after_processor_receive(&start_handler);
+        pdata.before_processor_send(&start_handler);
+        assert_eq!(start_handler.input_messages.get(), 0);
+        assert_eq!(start_handler.start_signals_calls.get(), 0);
+        assert_eq!(start_handler.input_size.get(), 0);
+        assert!(pdata.has_active_flow_metric());
+
+        let end_handler = FakeFlowMetricHandler::end(7);
+        pdata.after_processor_receive(&end_handler);
+        pdata.before_processor_send(&end_handler);
+        assert_eq!(end_handler.stop_total_calls.get(), 0);
+        assert_eq!(end_handler.output_messages.get(), 0);
+        assert_eq!(end_handler.stop_signals_calls.get(), 0);
+        assert_eq!(end_handler.output_size.get(), 0);
+        assert!(!pdata.has_active_flow_metric());
+    }
+
+    /// Scenario: Pdata with an empty semantic signal set enters a node and
+    /// leaves a source with message and item-count interests, then its
+    /// payload is dropped during unwinding.
+    /// Guarantees: No signal is captured and no item count is stamped, and the
+    /// engine's signal accessor (used for node outcome and channel metrics)
+    /// returns `None` before and after the drop, so those per-signal metrics
+    /// are skipped rather than counted as logs.
+    #[test]
+    fn node_and_channel_metrics_skip_pdata_without_a_signal() {
+        use otel_arrow_dfe_engine::{ReceivedAtNode, Unwindable};
+
+        let mut pdata = empty_signal_set_pdata();
+        pdata.received_at_node(
+            42,
+            Interests::NODE_INPUT_METRICS | Interests::NODE_ITEM_COUNTS,
+        );
+        let frame = pdata.context.frames().last().expect("consumer frame");
+        assert_eq!(frame.input_items, 0);
+        assert_eq!(pdata.context.signal(), None);
+        assert_eq!(Unwindable::signal(&pdata), None);
+
+        let mut source = empty_signal_set_pdata();
+        source.prepare_source_send(
+            Interests::NODE_OUTPUT_METRICS | Interests::NODE_ITEM_COUNTS,
+            5,
+            true,
+        );
+        let frame = source.context.frames().last().expect("source frame");
+        assert_eq!(frame.output_items, 0);
+        assert_eq!(source.context.signal(), None);
+
+        pdata.drop_payload();
+        assert!(pdata.semantic_signals().is_empty());
+        assert_eq!(Unwindable::signal(&pdata), None);
+    }
+
     #[tokio::test]
     async fn shared_receiver_send_with_source_node() {
         let (tx, mut rx) = mpsc::channel::<OtapPdata>(4);

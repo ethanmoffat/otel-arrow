@@ -115,12 +115,6 @@ pub enum RegistryError {
         /// Duplicated representation identity.
         representation: PdataRepresentation,
     },
-    /// An Arrow registration has no supported signals.
-    #[error("pdata Arrow representation `{representation}` has no supported signals")]
-    EmptyArrowSignals {
-        /// Invalid registration identity.
-        representation: PdataRepresentation,
-    },
     /// The requested Arrow representation is not linked into this binary.
     #[error("no pdata Arrow codec registered for `{representation}`")]
     ArrowNotFound {
@@ -181,15 +175,16 @@ pub enum CodecError {
         /// Requested operation.
         operation: CodecOperation,
     },
-    /// A registered Arrow codec does not support an operation for this signal.
-    #[error("pdata Arrow codec `{representation}` cannot {operation} {signal:?}")]
+    /// A registered Arrow codec does not support an operation for these
+    /// semantic signals.
+    #[error("pdata Arrow codec `{representation}` cannot {operation} {signals:?}")]
     UnsupportedArrow {
         /// Representation identity.
         representation: PdataRepresentation,
         /// Requested operation.
         operation: CodecOperation,
-        /// Requested signal.
-        signal: otel_arrow_dfe_config::SignalType,
+        /// Requested semantic signals.
+        signals: otel_arrow_dfe_config::SignalSet,
     },
     /// A codec failed while processing telemetry.
     #[error("pdata codec `{encoding}` failed to {operation}: {source}")]

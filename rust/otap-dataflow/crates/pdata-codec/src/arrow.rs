@@ -5,7 +5,7 @@
 
 use std::hash::{Hash, Hasher};
 
-use otel_arrow_dfe_config::SignalType;
+use otel_arrow_dfe_config::{SignalSet, SignalType};
 use otel_arrow_dfe_pdata::{OtapArrowRecords, PdataArrowRecordSet, PdataRepresentation};
 
 use crate::{CodecCapabilities, CodecError, CodecOperation};
@@ -47,7 +47,13 @@ pub struct ArrowCodecMetadata {
 }
 
 impl ArrowCodecMetadata {
-    /// Declares a representation identity, version, and supported signals.
+    /// Declares a representation identity, version, and the semantic signals
+    /// its content can carry.
+    ///
+    /// An empty `signals` slice registers a representation whose contract
+    /// carries no semantic signal. Its content has an empty semantic signal
+    /// set; it can pass through the pipeline but cannot be converted to native
+    /// OTAP.
     #[must_use]
     pub const fn new(representation: PdataRepresentation, signals: &'static [SignalType]) -> Self {
         Self {
@@ -62,7 +68,8 @@ impl ArrowCodecMetadata {
         &self.representation
     }
 
-    /// Signals understood by this codec.
+    /// Semantic signals this representation can carry. Empty when it carries
+    /// none.
     #[must_use]
     pub const fn signals(&self) -> &'static [SignalType] {
         self.signals
@@ -161,9 +168,27 @@ impl ResolvedArrowCodec {
         self.0.encoder.is_some()
     }
 
-    /// Validates pass-through support for a signal.
-    pub fn require_passthrough(self, signal: SignalType) -> Result<(), CodecError> {
-        self.require(signal, CodecOperation::PassThrough, true)
+    /// Validates pass-through support for a semantic signal set.
+    ///
+    /// A representation registered without semantic signals passes through
+    /// only content with an empty set. Otherwise the set must be non-empty and
+    /// every signal in it must be registered.
+    pub fn require_passthrough(self, signals: SignalSet) -> Result<(), CodecError> {
+        let registered = self.metadata().signals();
+        let supported = if signals.is_empty() {
+            registered.is_empty()
+        } else {
+            signals.iter().all(|signal| registered.contains(&signal))
+        };
+        if supported {
+            Ok(())
+        } else {
+            Err(CodecError::UnsupportedArrow {
+                representation: self.representation().clone(),
+                operation: CodecOperation::PassThrough,
+                signals,
+            })
+        }
     }
 
     /// Validates decoder support for a signal.
@@ -188,7 +213,7 @@ impl ResolvedArrowCodec {
             Err(CodecError::UnsupportedArrow {
                 representation: self.representation().clone(),
                 operation,
-                signal,
+                signals: SignalSet::single(signal),
             })
         }
     }

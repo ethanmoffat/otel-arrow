@@ -1309,6 +1309,7 @@ where
 #[allow(unused_imports)]
 mod tests {
     use super::*;
+    use otel_arrow_dfe_config::SignalSet;
     use otel_arrow_dfe_pdata::otap::OtapBatchStore;
     use otel_arrow_dfe_pdata::{SchemaFingerprint, logs, metrics, record_batch, traces};
 
@@ -1446,11 +1447,13 @@ mod tests {
         assert_eq!(*returned, records);
     }
 
-    /// Scenario: A record set whose second table holds two batches, and a record
-    /// set that carries representation metadata, are persisted.
+    /// Scenario: A record set whose second table holds two batches, a record set
+    /// that carries representation metadata, and a record set with an empty
+    /// semantic signal set are persisted.
     /// Guarantees: The adapter rejects each with a typed unsupported-content
     /// error and hands back the untouched record set, instead of storing only
-    /// the first batch or silently dropping the metadata.
+    /// the first batch, silently dropping the metadata, or storing the record
+    /// set under a signal-specific slot it does not have.
     #[test]
     fn pluggable_record_set_with_unpersistable_content_is_rejected() {
         let first = pluggable_table(1, "example.logs.root", &[1]);
@@ -1473,6 +1476,11 @@ mod tests {
         let metadata_records = pluggable_records(SignalType::Logs, 1)
             .with_metadata(bytes::Bytes::from_static(b"header"))
             .expect("metadata");
+        let (representation, _, root_items, tables, _) =
+            pluggable_records(SignalType::Logs, 1).into_parts();
+        let unsignaled_records =
+            PdataArrowRecordSet::new(representation, SignalSet::empty(), root_items, tables)
+                .expect("record set without signals");
 
         for (records, expected) in [
             (
@@ -1485,6 +1493,10 @@ mod tests {
             (
                 metadata_records,
                 UnsupportedPluggableContent::Metadata { bytes: 6 },
+            ),
+            (
+                unsignaled_records,
+                UnsupportedPluggableContent::EmptySignalSet,
             ),
         ] {
             let Err((error, returned)) = PdataArrowBundleAdapter::new(Box::new(records.clone()))

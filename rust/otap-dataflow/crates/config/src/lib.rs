@@ -125,6 +125,12 @@ impl SignalSet {
     }
 }
 
+impl From<SignalType> for SignalSet {
+    fn from(signal: SignalType) -> Self {
+        Self::single(signal)
+    }
+}
+
 impl std::fmt::Debug for SignalSet {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.debug_set().entries(self.iter()).finish()

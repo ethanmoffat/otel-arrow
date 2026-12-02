@@ -1205,8 +1205,8 @@ mod tests {
     use super::*;
     use arrow::array::{ArrayRef, UInt32Array};
     use arrow::datatypes::{DataType, Field, Schema};
-    use otel_arrow_dfe_config::SignalType;
     use otel_arrow_dfe_config::node::NodeUserConfig;
+    use otel_arrow_dfe_config::{SignalSet, SignalType};
     use otel_arrow_dfe_engine::context::ControllerContext;
     use otel_arrow_dfe_engine::control::{
         NodeControlMsg, PipelineCompletionMsg, RuntimeControlMsg, pipeline_completion_msg_channel,
@@ -1364,6 +1364,10 @@ mod tests {
     }
 
     fn make_arrow_pdata() -> OtapPdata {
+        arrow_pdata(SignalType::Logs.into())
+    }
+
+    fn arrow_pdata(signals: SignalSet) -> OtapPdata {
         let batch = arrow::array::RecordBatch::try_new(
             Arc::new(Schema::new(vec![Field::new(
                 "value",
@@ -1385,7 +1389,7 @@ mod tests {
                 PdataRepresentationId::new("example.logs"),
                 RepresentationVersion::new(1, 0),
             ),
-            SignalType::Logs,
+            signals,
             3,
             [table],
         )
@@ -1821,6 +1825,56 @@ mod tests {
             msg.contains("duplicate destination port"),
             "unexpected error: {msg}"
         );
+    }
+
+    /// Scenario: Pluggable Arrow pdata with an empty semantic signal set is
+    /// fanned out to two destinations that both acknowledge it.
+    /// Guarantees: Each destination receives the record set unchanged, with an
+    /// empty signal set and the original Arrow arrays, and upstream receives
+    /// exactly one ACK. Fan-out neither needs nor assigns a signal.
+    #[tokio::test]
+    async fn fanout_passes_through_pdata_without_a_signal() {
+        let mut h = build_harness(
+            json!([
+                make_dest("p1", true, None, None),
+                make_dest("p2", false, None, None)
+            ]),
+            "parallel",
+            "all",
+        );
+        let pdata = arrow_pdata(SignalSet::empty()).test_subscribe_to(
+            Interests::ACKS | Interests::NACKS,
+            smallvec![],
+            TEST_UPSTREAM_NODE_ID,
+        );
+        let original = Arc::clone(arrow_column(&pdata));
+        h.fanout
+            .process(Message::PData(pdata), &mut h.effect)
+            .await
+            .expect("process ok");
+
+        for port in ["p1", "p2"] {
+            let mut msgs = drain(h.outputs.get_mut(port).expect("port"));
+            assert_eq!(msgs.len(), 1);
+            let msg = msgs.pop().expect("one message");
+            assert!(msg.semantic_signals().is_empty());
+            assert!(Arc::ptr_eq(arrow_column(&msg), &original));
+            let mut ack = AckMsg::new(msg);
+            ack.unwind.route = ack.accepted.source_route().unwrap();
+            h.fanout
+                .process(Message::Control(NodeControlMsg::Ack(ack)), &mut h.effect)
+                .await
+                .expect("ack ok");
+        }
+
+        assert!(h.fanout.inflight.is_empty());
+        let mut delivered = 0;
+        while let Ok(msg) = h.pipeline_completion_rx.try_recv() {
+            if matches!(msg, PipelineCompletionMsg::DeliverAck { .. }) {
+                delivered += 1;
+            }
+        }
+        assert_eq!(delivered, 1);
     }
 
     #[tokio::test]

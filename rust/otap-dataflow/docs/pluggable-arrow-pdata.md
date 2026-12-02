@@ -94,6 +94,51 @@ via `CodecService::decode_arrow`. When no decoder is registered they return a
 typed codec error that keeps the original payload recoverable, and the node
 Nacks the message instead of panicking.
 
+## Semantic signals
+
+A semantic signal states what OpenTelemetry data means (traces, metrics, or
+logs). It is a different axis from the representation, which states how the
+data is carried. Each pdata message has a semantic signal set,
+`otel_arrow_dfe_config::SignalSet`. Standard OTLP and OTAP payloads always
+carry exactly one signal. A pluggable Arrow record set carries either one
+signal or an empty set; the empty set is for a registered representation whose
+contract carries no semantic signal, such as non-signal source observations.
+There is no neutral `SignalType` value, and the carrier never assigns a signal
+to content that has none. Mixed signal sets cannot be constructed yet.
+
+`PdataArrowRecordSet::new` takes the set: pass a `SignalType` for content with
+one signal, or `SignalSet::empty()` for content without one.
+
+```rust,ignore
+let records = PdataArrowRecordSet::new(
+    representation,
+    SignalSet::empty(),
+    root_item_count,
+    [table],
+)?;
+```
+
+`OtapPdata`, `PdataPayload`, and `PdataArrowRecordSet` report
+`semantic_signals()` and `single_signal()`. `single_signal()` returns `None`
+for an empty set. There is no infallible `signal_type()` on these types;
+native records and views keep theirs because they always hold one signal.
+A consumer that needs exactly one signal calls `require_single_signal()`, which
+returns `CodecError::SingleSignalRequired` otherwise:
+
+- Processors and exporters that need one signal reject the message with a
+  permanent NACK that carries the typed error.
+- Codec paths that need one signal, such as encoding, batching, and Arrow
+  decoding to native OTAP, return the typed error.
+- Processors that act on selected signals and forward everything else (for
+  example the log parser, log sampling, temporal reaggregation, and transform
+  processors) forward the message unchanged.
+- Metrics attributed by signal skip the message instead of counting it under a
+  guessed signal. This covers flow metrics, node item and outcome metrics,
+  channel metrics, and node-specific counters.
+
+Wiring validation already keeps pluggable Arrow content away from
+standard-only nodes, so for them this handling is a fail-closed backstop.
+
 ## Registration and conversion
 
 `otel-arrow-dfe-pdata-codec` provides `register_pdata_arrow_codec!`.
@@ -117,6 +162,15 @@ register_pdata_arrow_codec!(
         .with_encoder(create_encoder),
 );
 ```
+
+The signal slice lists the semantic signals the representation can carry. An
+empty slice (`ArrowCodecMetadata::new(REPRESENTATION, &[])`) registers a
+representation that carries no semantic signal. `CodecService::admit_arrow`
+admits a record set with an empty signal set only for a representation
+registered with no signals, and a record set with a signal only when that
+signal is registered; anything else fails with `CodecError::UnsupportedArrow`.
+Content without a signal can pass through the pipeline, but cannot be decoded
+to native OTAP.
 
 A pass-through-only representation omits both factories. `CodecService`
 creates registered mutable codec instances lazily per pipeline when a caller
@@ -151,6 +205,10 @@ behavior, and the noop exporter accepts all representations. Other existing
 processors and exporters remain standard-only until they implement an explicit
 Arrow capability. The batch processor has no batching plan for pluggable Arrow
 record sets and permanently NACKs them if one reaches it.
+
+Fan-out and retry forward a record set with an empty signal set unchanged. The
+signal-type router cannot route it, so it sends a permanent NACK with
+`NackCause::Refused` instead of picking a port.
 
 The following is a topology example only. The component URNs do not exist yet:
 
@@ -202,14 +260,16 @@ Quiver and replays them unchanged:
 - Record sets that exceed the table-count or manifest-size limit are rejected
   with `BundleConversionError::PersistenceLimitExceeded` and permanently NACKed
   with the original payload.
-- The manifest stores one batch per table and no representation metadata.
-  Record sets with a multi-batch table or with metadata are rejected with
+- The manifest stores one batch per table, no representation metadata, and
+  exactly one signal. Record sets with a multi-batch table, with metadata, or
+  with an empty signal set are rejected with
   `BundleConversionError::UnsupportedPluggableContent` and permanently NACKed
   with the original payload until a manifest version that persists them
-  exists. Because the processor declares a pass-through wiring contract, this
-  happens at runtime when such a record set arrives, not when the pipeline is
-  built. In-memory support for multi-batch tables and metadata does not imply
-  durable storage or replay support.
+  exists. The processor never assigns a signal to content that has none.
+  Because the processor declares a pass-through wiring contract, this happens
+  at runtime when such a record set arrives, not when the pipeline is built.
+  In-memory support for multi-batch tables, metadata, and empty signal sets
+  does not imply durable storage or replay support.
 
 The processor declares `PdataWiringContract::PASSTHROUGH`, so a topology such
 as pluggable receiver -> `processor:durable_buffer` -> pluggable exporter
@@ -230,9 +290,10 @@ The next worker can:
 
 1. decode or adapt an incoming Flight batch into `PdataArrowTable` values;
 2. preserve the sender or adapter schema fingerprint exactly;
-3. construct `PdataArrowRecordSet` with the registered identity and root count;
-4. call `CodecService::admit_arrow` to fail closed if the identity/version or
-   signal is not registered;
+3. construct `PdataArrowRecordSet` with the registered identity, semantic
+   signal set, and root count;
+4. call `CodecService::admit_arrow` to fail closed if the identity/version is
+   not registered or the signal set does not match the registration;
 5. wrap it with `PdataPayload::from_pdata_arrow` (or `.into()`); and
 6. send the resulting `OtapPdata` through the normal bounded effect-handler
    channel.

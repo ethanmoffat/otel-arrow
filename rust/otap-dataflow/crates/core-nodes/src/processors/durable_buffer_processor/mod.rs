@@ -3096,13 +3096,15 @@ mod tests {
             .validate(|_| async {});
     }
 
-    /// Scenario: A pluggable Arrow record set with a two-batch table, and one that
-    /// carries representation metadata, are each sent through the durable buffer.
-    /// Guarantees: Because durable storage cannot keep either yet, the sender gets
-    /// a permanent NACK that returns the original record set, and nothing is
-    /// forwarded downstream.
+    /// Scenario: A pluggable Arrow record set with a two-batch table, one that
+    /// carries representation metadata, and one with an empty semantic signal
+    /// set are each sent through the durable buffer.
+    /// Guarantees: Because durable storage cannot keep any of them yet, the
+    /// sender gets a permanent NACK that returns the original record set, and
+    /// nothing is forwarded downstream.
     #[test]
     fn pluggable_arrow_payload_with_unpersistable_content_is_permanently_nacked() {
+        use otel_arrow_dfe_config::SignalSet;
         use otel_arrow_dfe_engine::control::{
             PipelineCompletionMsg, pipeline_completion_msg_channel,
         };
@@ -3112,20 +3114,23 @@ mod tests {
 
         let (representation, signals, root_items, tables, _) =
             pluggable_test_records(1).into_parts();
-        let signal = signals.single_signal().expect("single-signal record set");
         let (table_id, schema_id, fingerprint, mut batches) =
             tables.into_iter().next().expect("one table").into_parts();
         batches.push(batches[0].clone());
         let multi_batch = PdataArrowTable::from_batches(table_id, schema_id, fingerprint, batches)
             .expect("multi-batch table");
         let multi_batch_records =
-            PdataArrowRecordSet::new(representation, signal, root_items, [multi_batch])
+            PdataArrowRecordSet::new(representation, signals, root_items, [multi_batch])
                 .expect("record set");
         let metadata_records = pluggable_test_records(1)
             .with_metadata(bytes::Bytes::from_static(b"header"))
             .expect("metadata");
+        let (representation, _, root_items, tables, _) = pluggable_test_records(1).into_parts();
+        let unsignaled_records =
+            PdataArrowRecordSet::new(representation, SignalSet::empty(), root_items, tables)
+                .expect("record set without signals");
 
-        for records in [multi_batch_records, metadata_records] {
+        for records in [multi_batch_records, metadata_records, unsignaled_records] {
             let rt = TestRuntime::new();
             let temp_dir = tempfile::tempdir().expect("tempdir");
             let processor = create_test_durable_buffer(

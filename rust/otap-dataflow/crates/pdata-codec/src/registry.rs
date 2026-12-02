@@ -25,7 +25,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock};
 
 use bytes::Bytes;
-use otel_arrow_dfe_config::SignalType;
+use otel_arrow_dfe_config::{SignalSet, SignalType};
 use otel_arrow_dfe_pdata::{PdataRepresentation, PdataRepresentationId, RepresentationVersion};
 
 use crate::{
@@ -688,14 +688,15 @@ impl CodecRegistry {
             })
     }
 
-    /// Resolves and validates Arrow pass-through support.
+    /// Resolves and validates Arrow pass-through support for a semantic
+    /// signal set. See [`ResolvedArrowCodec::require_passthrough`].
     pub fn resolve_arrow_passthrough(
         &self,
         representation: &PdataRepresentation,
-        signal: SignalType,
+        signals: SignalSet,
     ) -> Result<ResolvedArrowCodec, CodecError> {
         let codec = self.resolve_arrow(representation)?;
-        codec.require_passthrough(signal)?;
+        codec.require_passthrough(signals)?;
         Ok(codec)
     }
 
@@ -816,11 +817,6 @@ fn validate_arrow_registration(registration: &ArrowCodecRegistration) -> Result<
         return Err(RegistryError::InvalidArrowIdentity {
             representation: representation.clone(),
             reason: "identity must use lowercase ASCII letters, digits, '.', '_', '-', or ':'",
-        });
-    }
-    if registration.metadata.signals().is_empty() {
-        return Err(RegistryError::EmptyArrowSignals {
-            representation: representation.clone(),
         });
     }
     Ok(())

@@ -995,6 +995,77 @@ mod tests {
             validation.validate(|_| async {});
         }
 
+        /// Scenario: pluggable Arrow pdata with an empty semantic signal set
+        /// reaches a router whose `logs`, `metrics`, and `traces` ports are
+        /// all wired.
+        /// Guarantees: the router sends a permanent NACK classified as
+        /// `NackCause::Refused` with the original record set, and forwards
+        /// nothing to any port instead of routing to a guessed signal.
+        #[test]
+        fn test_pdata_without_a_signal_is_permanently_refused() {
+            let test_runtime = TestRuntime::new();
+            let node_id = test_node(test_runtime.config().name.clone());
+            let user_cfg = Arc::new(NodeUserConfig::new_processor_config(SIGNAL_TYPE_ROUTER_URN));
+            let mut wrapper = ProcessorWrapper::local(
+                SignalTypeRouter::new(SignalTypeRouterConfig::default()),
+                node_id.clone(),
+                user_cfg,
+                test_runtime.config(),
+            );
+            let mut receivers = Vec::new();
+            for port in [PORT_LOGS, PORT_METRICS, PORT_TRACES] {
+                let (tx, rx) = mpsc::Channel::new(1);
+                wrapper
+                    .set_pdata_sender(
+                        node_id.clone(),
+                        port.into(),
+                        Sender::Local(LocalSender::mpsc(tx)),
+                    )
+                    .expect("named sender should attach");
+                receivers.push(rx);
+            }
+
+            let records = otel_arrow_dfe_pdata::PdataArrowRecordSet::new(
+                otel_arrow_dfe_pdata::PdataRepresentation::new(
+                    otel_arrow_dfe_pdata::PdataRepresentationId::new("test.unsignaled"),
+                    otel_arrow_dfe_pdata::RepresentationVersion::new(1, 0),
+                ),
+                otel_arrow_dfe_config::SignalSet::empty(),
+                3,
+                [],
+            )
+            .expect("valid record set without signals");
+
+            let validation = test_runtime
+                .set_processor(wrapper)
+                .run_test(move |mut ctx| {
+                    Box::pin(async move {
+                        let (completion_tx, mut completion_rx) = pipeline_completion_msg_channel(4);
+                        ctx.set_pipeline_completion_sender(completion_tx);
+
+                        let pdata = OtapPdata::new_default(records.clone().into())
+                            .test_subscribe_to(
+                                Interests::NACKS | Interests::RETURN_DATA,
+                                TestCallData::default().into(),
+                                105,
+                            );
+                        ctx.process(Message::PData(pdata))
+                            .await
+                            .expect("router should refuse pdata without a signal");
+
+                        let nack = expect_nack(&mut completion_rx, 105).await;
+                        assert!(nack.permanent);
+                        assert_eq!(nack.cause, NackCause::Refused);
+                        assert_eq!(nack.refused.payload_ref().pdata_arrow_ref(), Some(&records));
+                        for rx in &receivers {
+                            assert!(matches!(rx.try_recv(), Err(RecvError::Empty)));
+                        }
+                    })
+                });
+
+            validation.validate(|_| async {});
+        }
+
         /// Scenario: a blocked route is parked locally when shutdown starts.
         /// Guarantees: the parked message is retryable-NACKed with
         /// `cause = NodeShutdown` instead of being left behind in router-local

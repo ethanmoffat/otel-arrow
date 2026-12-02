@@ -1264,6 +1264,123 @@ mod test {
             });
     }
 
+    fn create_unsignaled_pdata() -> OtapPdata {
+        let records = otel_arrow_dfe_pdata::PdataArrowRecordSet::new(
+            otel_arrow_dfe_pdata::PdataRepresentation::new(
+                otel_arrow_dfe_pdata::PdataRepresentationId::new("test.unsignaled"),
+                otel_arrow_dfe_pdata::RepresentationVersion::new(1, 0),
+            ),
+            otel_arrow_dfe_config::SignalSet::empty(),
+            3,
+            [],
+        )
+        .expect("valid record set without signals");
+        OtapPdata::new(
+            otel_arrow_dfe_otap::pdata::Context::default(),
+            otel_arrow_dfe_pdata_codec::OtapPayload::from_pdata_arrow(records),
+        )
+    }
+
+    /// Scenario: Pluggable Arrow pdata with an empty semantic signal set is
+    /// forwarded, transiently NACKed, retried, and then acknowledged.
+    /// Guarantees: The retried message is the same record set with an empty
+    /// signal set, upstream receives the ACK, and no retry metric is recorded
+    /// under a guessed signal.
+    #[test]
+    fn test_retry_processor_retries_pdata_without_a_signal() {
+        let pipeline_ctx = create_test_pipeline_context();
+        let node = test_node("retry-processor-unsignaled");
+        let rt: TestRuntime<OtapPdata> = TestRuntime::new();
+
+        let mut node_config = NodeUserConfig::new_processor_config(RETRY_PROCESSOR_URN);
+        node_config.config = create_test_config();
+
+        let proc = crate::processors::retry_processor::create_retry_processor(
+            pipeline_ctx,
+            node,
+            Arc::new(node_config),
+            rt.config(),
+            &otel_arrow_dfe_engine::capability::registry::Capabilities::empty(),
+        )
+        .expect("create processor");
+
+        rt.set_processor(proc)
+            .run_test(move |mut ctx| async move {
+                let (pipeline_completion_tx, mut pipeline_completion_rx) =
+                    pipeline_completion_msg_channel(10);
+                ctx.set_pipeline_completion_sender(pipeline_completion_tx);
+
+                let original = create_unsignaled_pdata();
+                let pdata_in = original.clone().test_subscribe_to(
+                    Interests::ACKS | Interests::NACKS | Interests::RETURN_DATA,
+                    TestCallData::default().into(),
+                    4444,
+                );
+                ctx.process(Message::PData(pdata_in))
+                    .await
+                    .expect("process initial message");
+
+                let mut output = ctx.drain_pdata().await;
+                assert_eq!(output.len(), 1);
+                let first_attempt = output.remove(0);
+                assert_eq!(
+                    first_attempt.payload_ref().pdata_arrow_ref(),
+                    original.payload_ref().pdata_arrow_ref()
+                );
+
+                let (_, nack_msg) = next_nack(NackMsg::new("transient", first_attempt))
+                    .expect("expected nack subscriber");
+                ctx.process(Message::nack_ctrl_msg(nack_msg))
+                    .await
+                    .expect("process transient nack");
+                let when = ctx
+                    .next_local_control_deadline()
+                    .expect("retry is scheduled");
+                let control = ctx
+                    .take_due_local_control(when)
+                    .expect("scheduled local control");
+                ctx.process(Message::Control(control))
+                    .await
+                    .expect("process resumed data");
+
+                let mut retried = ctx.drain_pdata().await;
+                assert_eq!(retried.len(), 1);
+                let retried = retried.remove(0);
+                assert!(retried.semantic_signals().is_empty());
+                assert_eq!(
+                    retried.payload_ref().pdata_arrow_ref(),
+                    original.payload_ref().pdata_arrow_ref()
+                );
+
+                let (_, ack_msg) = next_ack(AckMsg::new(retried)).expect("expected ack subscriber");
+                ctx.process(Message::ack_ctrl_msg(ack_msg))
+                    .await
+                    .expect("process ack");
+                match next_completion(
+                    &mut pipeline_completion_rx,
+                    Duration::from_secs(1),
+                    "retry processor upstream ack",
+                )
+                .await
+                {
+                    PipelineCompletionMsg::DeliverAck { ack } => {
+                        let (node_id, ack) = next_ack(ack).expect("expected ack subscriber");
+                        assert_eq!(node_id, 4444);
+                        assert!(ack.accepted.semantic_signals().is_empty());
+                    }
+                    other => panic!("expected upstream ack, got {other:?}"),
+                }
+
+                assert_eq!(
+                    collect_retry_metrics(&mut ctx).await,
+                    RetryMetricSummary::default()
+                );
+            })
+            .validate(|ctx| async move {
+                ctx.counters().assert(0, 0, 0, 0);
+            });
+    }
+
     /// Scenario: A transient downstream NACK does not return the original payload.
     /// Guarantees: The processor emits a terminal NACK immediately without retrying empty data.
     #[test]

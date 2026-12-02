@@ -59,7 +59,7 @@ All events are emitted from
 | `durable_buffer.ingest.failed` | `error` | Non-backpressure ingest error; the upstream bundle is NACKed. |
 | `durable_buffer.otlp.adapter_failed` | `error` | `OtlpBytesAdapter` creation failed in `PassThrough` mode; the upstream bundle is NACKed with the original bytes. |
 | `durable_buffer.otlp.conversion_failed` | `error` | OTLP->Arrow conversion failed in `ConvertToArrow` mode; the upstream bundle is NACKed with the original bytes. |
-| `durable_buffer.representation.unsupported` | `error` | A pluggable Arrow record set exceeds the Quiver table count or manifest size limit, or has a multi-batch table or representation metadata that the manifest cannot store; the upstream bundle is permanently NACKed with the original record set. |
+| `durable_buffer.representation.unsupported` | `error` | A pluggable Arrow record set exceeds the Quiver table count or manifest size limit, or has a multi-batch table, representation metadata, or an empty semantic signal set that the manifest cannot store; the upstream bundle is permanently NACKed with the original record set. |
 
 ### Upstream ACK after WAL sync
 

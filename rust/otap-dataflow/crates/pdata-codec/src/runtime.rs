@@ -309,12 +309,16 @@ impl CodecService {
     }
 
     /// Admits a known Arrow representation for pass-through without conversion.
+    ///
+    /// The record set's semantic signals must match the registration: an
+    /// empty set is admitted only for a representation registered without
+    /// semantic signals.
     pub fn admit_arrow(
         &self,
         records: &PdataArrowRecordSet,
     ) -> Result<ResolvedArrowCodec, CodecError> {
         self.registry
-            .resolve_arrow_passthrough(records.representation(), arrow_single_signal(records)?)
+            .resolve_arrow_passthrough(records.representation(), records.semantic_signals())
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, CodecRuntime>, CodecError> {
@@ -744,6 +748,18 @@ mod tests {
             .with_decoder(|| Box::new(EmptyArrowDecoder))
             .with_encoder(|| Box::new(EmptyArrowEncoder))];
 
+    const UNSIGNALED_ARROW_REPRESENTATION: PdataRepresentation = PdataRepresentation::new(
+        PdataRepresentationId::new("test-arrow-unsignaled"),
+        RepresentationVersion::new(1, 0),
+    );
+    static UNSIGNALED_ARROW_METADATA: ArrowCodecMetadata =
+        ArrowCodecMetadata::new(UNSIGNALED_ARROW_REPRESENTATION, &[]);
+    static MIXED_SIGNAL_ARROW_REGISTRATIONS: [ArrowCodecRegistration; 2] = [
+        ArrowCodecRegistration::new(&UNSIGNALED_ARROW_METADATA),
+        ArrowCodecRegistration::new(&TEST_ARROW_METADATA)
+            .with_decoder(|| Box::new(EmptyArrowDecoder)),
+    ];
+
     const METADATA_ARROW_REPRESENTATION: PdataRepresentation = PdataRepresentation::new(
         PdataRepresentationId::new("test-arrow-metadata"),
         RepresentationVersion::new(1, 0),
@@ -1110,5 +1126,58 @@ mod tests {
             .decode_arrow(&records)
             .expect("decode Arrow records with metadata");
         assert_eq!(decoded.signal_type(), SignalType::Logs);
+    }
+
+    /// Scenario: One representation is registered without semantic signals and
+    /// another for logs; record sets with an empty signal set and with logs are
+    /// admitted against both, and the empty-set record set is decoded.
+    /// Guarantees: Registration without signals is valid. Admission accepts an
+    /// empty set only for the representation registered without signals and
+    /// logs only for the logs registration, and rejects the other pairs with a
+    /// typed pass-through error. Decoding empty-set content to native OTAP fails
+    /// with a typed error instead of assuming a signal.
+    #[test]
+    fn arrow_admission_matches_registered_semantic_signals() {
+        let registry = CodecRegistry::validate_with_arrow(
+            &NO_BYTE_REGISTRATIONS,
+            &MIXED_SIGNAL_ARROW_REGISTRATIONS,
+        )
+        .expect("registration without semantic signals is valid");
+        let service = CodecServiceBuilder::from_registry(Arc::new(registry))
+            .build()
+            .expect("valid Arrow test service");
+        let records = |representation, signals: SignalSet| {
+            PdataArrowRecordSet::new(representation, signals, 0, []).expect("valid record set")
+        };
+        let unsignaled = records(UNSIGNALED_ARROW_REPRESENTATION, SignalSet::empty());
+        let logs = records(TEST_ARROW_REPRESENTATION, SignalType::Logs.into());
+
+        let admitted = service
+            .admit_arrow(&unsignaled)
+            .expect("admit content without semantic signals");
+        assert_eq!(admitted.representation(), &UNSIGNALED_ARROW_REPRESENTATION);
+        let _ = service.admit_arrow(&logs).expect("admit logs content");
+
+        for (representation, signals) in [
+            (TEST_ARROW_REPRESENTATION, SignalSet::empty()),
+            (UNSIGNALED_ARROW_REPRESENTATION, SignalType::Logs.into()),
+        ] {
+            let input = records(representation.clone(), signals);
+            assert!(matches!(
+                service.admit_arrow(&input),
+                Err(CodecError::UnsupportedArrow {
+                    representation: rejected,
+                    operation: CodecOperation::PassThrough,
+                    signals: rejected_signals,
+                }) if rejected == representation && rejected_signals == signals
+            ));
+        }
+
+        let empty_logs = records(TEST_ARROW_REPRESENTATION, SignalSet::empty());
+        assert!(matches!(
+            service.decode_arrow(&empty_logs),
+            Err(CodecError::SingleSignalRequired { signals, .. }) if signals.is_empty()
+        ));
+        assert_eq!(service.test_instance_count().unwrap(), 0);
     }
 }
