@@ -95,6 +95,11 @@ pub enum KafkaExporterError {
     #[error("No topic configured for signal type: {0:?}")]
     MissingTopic(SignalType),
 
+    /// The pdata does not carry exactly one signal, so no per-signal
+    /// configuration applies. Non-retryable.
+    #[error("{0}")]
+    NoSingleSignal(otel_arrow_dfe_pdata_codec::CodecError),
+
     /// Kafka client error.
     #[error("Kafka client error: {0}")]
     KafkaError(#[from] KafkaError),

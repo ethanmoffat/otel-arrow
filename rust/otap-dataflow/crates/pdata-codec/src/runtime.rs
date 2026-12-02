@@ -34,6 +34,7 @@ use otel_arrow_dfe_config::codecs::{
     CodecBinding, CodecConfiguration, DecodeConfig, DecodeValidation as ConfigValidation,
     ResolvedCodecsConfig,
 };
+use otel_arrow_dfe_config::{SignalSet, SignalType};
 use otel_arrow_dfe_pdata::{
     OtapArrowRecords, OtapPayloadHelpers, PdataArrowRecordSet, PdataRepresentation,
 };
@@ -300,7 +301,7 @@ impl CodecService {
     pub(crate) fn allows_encoded_forwarding(
         &self,
         plan: &EncodingPlan,
-        signal: otel_arrow_dfe_config::SignalType,
+        signal: SignalType,
     ) -> Result<bool, CodecError> {
         let prepared = self.prepared(plan.codec())?;
         prepared.codec.require_encoder(signal)?;
@@ -313,7 +314,7 @@ impl CodecService {
         records: &PdataArrowRecordSet,
     ) -> Result<ResolvedArrowCodec, CodecError> {
         self.registry
-            .resolve_arrow_passthrough(records.representation(), records.signal_type())
+            .resolve_arrow_passthrough(records.representation(), arrow_single_signal(records)?)
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, CodecRuntime>, CodecError> {
@@ -333,7 +334,7 @@ impl CodecService {
     pub fn decode_parts(
         &self,
         codec: ResolvedCodec,
-        signal: otel_arrow_dfe_config::SignalType,
+        signal: SignalType,
         bytes: &Bytes,
     ) -> Result<OtapArrowRecords, CodecError> {
         let prepared = self.prepared(codec)?;
@@ -407,9 +408,10 @@ impl CodecService {
         &self,
         records: &PdataArrowRecordSet,
     ) -> Result<OtapArrowRecords, CodecError> {
+        let signal = arrow_single_signal(records)?;
         let codec = self
             .registry
-            .resolve_arrow_decoder(records.representation(), records.signal_type())?;
+            .resolve_arrow_decoder(records.representation(), signal)?;
         let mut runtime = self.lock()?;
         let decoded = runtime
             .arrow_decoder(codec)?
@@ -417,11 +419,11 @@ impl CodecService {
             .map_err(|error| {
                 error.with_arrow_operation_context(records.representation(), CodecOperation::Decode)
             })?;
-        if decoded.signal_type() != records.signal_type() {
+        if decoded.signal_type() != signal {
             return Err(CodecError::ArrowSignalChanged {
                 representation: records.representation().clone(),
-                expected: records.signal_type(),
-                actual: decoded.signal_type(),
+                expected: records.semantic_signals(),
+                actual: SignalSet::single(decoded.signal_type()),
             });
         }
         Ok(decoded)
@@ -445,7 +447,7 @@ impl CodecService {
     pub fn view_parts<'a>(
         &self,
         codec: ResolvedCodec,
-        signal: otel_arrow_dfe_config::SignalType,
+        signal: SignalType,
         bytes: &'a Bytes,
         accepted_encodings: &AcceptedEncodings,
     ) -> Result<PdataView<'a>, CodecError> {
@@ -495,7 +497,7 @@ impl CodecService {
     pub fn batch(
         &self,
         codec: ResolvedCodec,
-        signal: otel_arrow_dfe_config::SignalType,
+        signal: SignalType,
         settings: &BatchSettings,
         inputs: Vec<Bytes>,
     ) -> Result<CodecBatches, CodecError> {
@@ -534,11 +536,11 @@ impl CodecService {
                 actual: encoded.representation().clone(),
             });
         }
-        if encoded.signal_type() != signal {
+        if encoded.semantic_signals() != SignalSet::single(signal) {
             return Err(CodecError::ArrowSignalChanged {
                 representation: representation.clone(),
-                expected: signal,
-                actual: encoded.signal_type(),
+                expected: SignalSet::single(signal),
+                actual: encoded.semantic_signals(),
             });
         }
         Ok(encoded)
@@ -566,6 +568,16 @@ impl CodecService {
             + runtime.arrow_decoders.len()
             + runtime.arrow_encoders.len())
     }
+}
+
+fn arrow_single_signal(records: &PdataArrowRecordSet) -> Result<SignalType, CodecError> {
+    let signals = records.semantic_signals();
+    signals
+        .single_signal()
+        .ok_or_else(|| CodecError::SingleSignalRequired {
+            representation: records.representation().clone(),
+            signals,
+        })
 }
 
 fn prepare(

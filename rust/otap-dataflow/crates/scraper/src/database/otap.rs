@@ -747,8 +747,8 @@ mod cache_tests {
             let payload = encoded.pdata.payload_ref();
             assert_eq!(payload.encoding(), Some(&PdataEncoding::OTLP));
             assert_eq!(
-                payload.signal_type(),
-                otel_arrow_dfe_config::SignalType::Logs
+                payload.single_signal(),
+                Some(otel_arrow_dfe_config::SignalType::Logs)
             );
             let actual = payload.encoded_bytes().expect("OTLP bytes");
             assert_eq!(encoded.encoded_bytes, expected.len());

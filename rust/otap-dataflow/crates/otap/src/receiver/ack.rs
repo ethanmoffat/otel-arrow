@@ -161,7 +161,11 @@ impl AckRegistry {
 pub fn route_ack_response(states: &AckRegistry, ack: AckMsg<OtapPdata>) -> RouteResponse {
     let calldata = ack.unwind.route.calldata;
     let resp = Ok(());
-    let state = match ack.accepted.signal_type() {
+    // Receivers only wait on standard telemetry, which always has one signal.
+    let Some(signal) = ack.accepted.single_signal() else {
+        return RouteResponse::None;
+    };
+    let state = match signal {
         SignalType::Logs => states.logs.as_ref(),
         SignalType::Metrics => states.metrics.as_ref(),
         SignalType::Traces => states.traces.as_ref(),
@@ -176,7 +180,9 @@ pub fn route_ack_response(states: &AckRegistry, ack: AckMsg<OtapPdata>) -> Route
 #[must_use]
 pub fn route_nack_response(states: &AckRegistry, mut nack: NackMsg<OtapPdata>) -> RouteResponse {
     let calldata = std::mem::take(&mut nack.unwind.route.calldata);
-    let signal_type = nack.refused.signal_type();
+    let Some(signal_type) = nack.refused.single_signal() else {
+        return RouteResponse::None;
+    };
     let resp = Err(nack);
     let state = match signal_type {
         SignalType::Logs => states.logs.as_ref(),
@@ -266,7 +272,7 @@ mod tests {
         assert!(registry.is_empty());
         for (signal, rx) in &mut waiters {
             let nack = rx.try_recv().unwrap().unwrap_err();
-            assert_eq!(nack.refused.signal_type(), *signal);
+            assert_eq!(nack.refused.single_signal(), Some(*signal));
             assert_eq!(nack.reason, "receiver stopped");
         }
     }

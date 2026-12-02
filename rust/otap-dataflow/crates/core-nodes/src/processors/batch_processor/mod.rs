@@ -874,7 +874,6 @@ impl BatchProcessor {
         effect: &mut local::EffectHandler<OtapPdata>,
         request: OtapPdata,
     ) -> Result<(), EngineError> {
-        let signal = request.signal_type();
         let (ctx, mut payload) = request.into_parts();
         if let Some(records) = payload.pdata_arrow_ref() {
             let reason = format!(
@@ -886,6 +885,18 @@ impl BatchProcessor {
                 .await?;
             return Ok(());
         }
+        let signal = match payload.require_single_signal() {
+            Ok(signal) => signal,
+            Err(error) => {
+                effect
+                    .notify_nack(NackMsg::new_permanent(
+                        error.to_string(),
+                        OtapPdata::new(ctx, payload),
+                    ))
+                    .await?;
+                return Ok(());
+            }
+        };
         let index = if self.config.format == BatchingFormat::Preserve {
             self.routes
                 .iter()
@@ -2404,7 +2415,7 @@ mod tests {
                         )
                         .unwrap();
                         let (context, mut payload) = output.into_parts();
-                        let signal = payload.signal_type();
+                        let signal = payload.single_signal().unwrap();
                         let bytes = payload.encode_bytes(&service, &plan).unwrap();
                         OtapPdata::new(context, plan.codec().admit(signal, bytes).unwrap().into())
                     };

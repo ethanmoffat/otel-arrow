@@ -162,7 +162,16 @@ impl FileExporter {
         effect_handler: &EffectHandler<OtapPdata>,
         accepted_encodings: &AcceptedEncodings,
     ) -> Result<(), Error> {
-        let signal = pdata.signal_type();
+        let signal = match pdata.require_single_signal() {
+            Ok(signal) => signal,
+            Err(error) => {
+                let reason = format!("file exporter rejected invalid pdata: {error}");
+                effect_handler
+                    .notify_nack(NackMsg::new_permanent(reason, pdata))
+                    .await?;
+                return Ok(());
+            }
+        };
         if pdata.is_empty() {
             effect_handler.notify_ack(AckMsg::new(pdata)).await?;
             self.record_export_outcome(signal, Outcome::Success);

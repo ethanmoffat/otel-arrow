@@ -814,8 +814,8 @@ mod tests {
                 Message::PData(mut pdata) => {
                     effect_handler.subscribe_to(Interests::ACKS, CallData::default(), &mut pdata);
                     let (context, payload) = pdata.into_parts();
-                    let dropped =
-                        OtapPdata::new(context, OtapPayload::empty(payload.signal_type()));
+                    let signal = payload.single_signal().expect("standard payload");
+                    let dropped = OtapPdata::new(context, OtapPayload::empty(signal));
                     effect_handler.notify_ack(AckMsg::new(dropped)).await
                 }
             }
@@ -1489,7 +1489,7 @@ mod tests {
                             ack.accepted.is_empty(),
                             "drop ack should carry an empty payload"
                         );
-                        assert_eq!(ack.accepted.signal_type(), SignalType::Logs);
+                        assert_eq!(ack.accepted.single_signal(), Some(SignalType::Logs));
                     }
                     other => panic!("expected DeliverAck, got {other:?}"),
                 }

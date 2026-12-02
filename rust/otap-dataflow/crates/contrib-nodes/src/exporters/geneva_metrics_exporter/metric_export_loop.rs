@@ -171,7 +171,14 @@ impl GenevaMetricsExporter {
         mut data: OtapPdata,
         effect_handler: &EffectHandler<OtapPdata>,
     ) -> WorkState {
-        let signal_type = data.signal_type();
+        let signal_type = match data.require_single_signal() {
+            Ok(signal_type) => signal_type,
+            Err(error) => {
+                let nack =
+                    NackMsg::new_permanent_with_cause(error.to_string(), data, NackCause::Refused);
+                return WorkState::Notifying(Self::nack_completion(effect_handler, nack));
+            }
+        };
         let mut attempt = self.metrics.attempt(signal_type);
         attempt.set_item_count_with(|| data.num_items() as u64);
         if signal_type != SignalType::Metrics {
@@ -540,16 +547,23 @@ impl Exporter<OtapPdata> for GenevaMetricsExporter {
                             )
                             .await?;
                         }
-                        if data.signal_type() == SignalType::Metrics {
+                        if data.single_signal() == Some(SignalType::Metrics) {
                             self.wait_for_shutdown_auth(tokio::time::Instant::from_std(deadline))
                                 .await;
                         }
                         if tokio::time::Instant::now() >= tokio::time::Instant::from_std(deadline) {
-                            let mut attempt = self.metrics.attempt(data.signal_type());
-                            attempt.set_item_count_with(|| data.num_items() as u64);
+                            // Attempts are counted per signal; pdata without
+                            // exactly one signal is refused without one.
+                            let attempt = data.single_signal().map(|signal| {
+                                let mut attempt = self.metrics.attempt(signal);
+                                attempt.set_item_count_with(|| data.num_items() as u64);
+                                attempt
+                            });
                             let nack = NackMsg::new(SHUTDOWN_AT_CAPACITY_MESSAGE, data);
-                            work =
-                                WorkState::Notifying(self.refuse(attempt, nack, &effect_handler));
+                            work = WorkState::Notifying(match attempt {
+                                Some(attempt) => self.refuse(attempt, nack, &effect_handler),
+                                None => Self::nack_completion(&effect_handler, nack),
+                            });
                             continue;
                         }
                     }

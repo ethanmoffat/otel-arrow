@@ -296,14 +296,15 @@ impl Exporter<OtapPdata> for ValidationExporter {
                     let time_elapsed = time.elapsed();
                     let (context, mut payload) = pdata.into_parts();
                     let source_node = context.source_node();
-                    let signal = payload.signal_type();
+                    // Pdata without exactly one signal cannot be compared as OTLP.
+                    let signal = payload.single_signal();
                     let msg = effect_handler
                         .encode_owned(&mut payload, &encoding_plan)
                         .await
                         .ok()
                         .and_then(|bytes| {
                             OtlpProtoMessage::try_from(OtlpProtoBytes::new_from_bytes(
-                                signal, bytes,
+                                signal?, bytes,
                             ))
                             .ok()
                         });

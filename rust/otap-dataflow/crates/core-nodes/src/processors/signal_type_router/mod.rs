@@ -485,7 +485,21 @@ impl local::Processor<OtapPdata> for SignalTypeRouter {
                 _ => Ok(()),
             },
             Message::PData(data) => {
-                let st = data.signal_type();
+                // Routing needs exactly one semantic signal. Anything else is
+                // refused permanently instead of being routed to a guessed port.
+                let st = match data.require_single_signal() {
+                    Ok(signal) => signal,
+                    Err(error) => {
+                        effect_handler
+                            .notify_nack(NackMsg::new_permanent_with_cause(
+                                error.to_string(),
+                                data,
+                                NackCause::Refused,
+                            ))
+                            .await?;
+                        return Ok(());
+                    }
+                };
                 // Notice: we do NOT record received here in Outcome based recording,
                 // prefer using the node consumed metric instead.
 

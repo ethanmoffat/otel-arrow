@@ -177,7 +177,7 @@ fn count_payload_items(c: &mut Criterion) {
             _ = group.bench_with_input(
                 BenchmarkId::new(format!("{format}/disabled"), record_count),
                 &disabled,
-                |b, pdata| b.iter(|| black_box(pdata.signal_type())),
+                |b, pdata| b.iter(|| black_box(pdata.single_signal())),
             );
 
             _ = group.bench_function(

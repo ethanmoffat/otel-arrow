@@ -43,8 +43,9 @@
 //! the root item count, and each table's ID, schema ID, and schema
 //! fingerprint, so the original record set can be rebuilt exactly.
 //!
-//! The manifest stores one batch per table and no representation metadata.
-//! Record sets with a multi-batch table or with metadata are rejected with
+//! The manifest stores one batch per table, no representation metadata, and
+//! exactly one signal. Record sets with a multi-batch table, with metadata, or
+//! with an empty semantic signal set are rejected with
 //! [`BundleConversionError::UnsupportedPluggableContent`] until a manifest
 //! version that persists them exists.
 //!
@@ -835,6 +836,8 @@ impl<'a> ManifestReader<'a> {
 pub struct PdataArrowBundleAdapter {
     /// The underlying pluggable record set.
     records: Box<PdataArrowRecordSet>,
+    /// The record set's single semantic signal.
+    signal_type: SignalType,
     /// Table IDs in slot order.
     table_ids: Vec<u32>,
     /// Slots in table order.
@@ -858,13 +861,19 @@ impl PdataArrowBundleAdapter {
     pub fn new(
         records: Box<PdataArrowRecordSet>,
     ) -> Result<Self, (BundleConversionError, Box<PdataArrowRecordSet>)> {
+        let unsupported = |content| BundleConversionError::UnsupportedPluggableContent {
+            representation: records.representation().clone(),
+            content,
+        };
         if let Some(content) = unsupported_pluggable_content(&records) {
-            let error = BundleConversionError::UnsupportedPluggableContent {
-                representation: records.representation().clone(),
-                content,
-            };
+            let error = unsupported(content);
             return Err((error, records));
         }
+        // Mixed signal sets cannot be constructed, so `None` means an empty set.
+        let Some(signal_type) = records.single_signal() else {
+            let error = unsupported(UnsupportedPluggableContent::EmptySignalSet);
+            return Err((error, records));
+        };
         let table_count = records.tables().len();
         if table_count > MAX_PLUGGABLE_TABLES {
             let error = BundleConversionError::PersistenceLimitExceeded {
@@ -876,7 +885,6 @@ impl PdataArrowBundleAdapter {
             return Err((error, records));
         }
 
-        let signal_type = records.signal_type();
         // The table count was bounded above, so every index has a reserved slot.
         let slots = (0..table_count)
             .filter_map(|index| pluggable_slot(signal_type, index))
@@ -921,12 +929,19 @@ impl PdataArrowBundleAdapter {
         );
         Ok(Self {
             records,
+            signal_type,
             table_ids,
             slots,
             descriptor,
             manifest,
             ingestion_time: SystemTime::now(),
         })
+    }
+
+    /// The record set's single semantic signal.
+    #[must_use]
+    pub const fn signal_type(&self) -> SignalType {
+        self.signal_type
     }
 
     /// Consume the adapter and return the original record set.
@@ -1048,6 +1063,8 @@ pub enum UnsupportedPluggableContent {
         /// Metadata length in bytes.
         bytes: usize,
     },
+    /// The record set carries no semantic signal.
+    EmptySignalSet,
 }
 
 impl std::fmt::Display for UnsupportedPluggableContent {
@@ -1060,6 +1077,9 @@ impl std::fmt::Display for UnsupportedPluggableContent {
             Self::Metadata { bytes } => write!(
                 formatter,
                 "the record set carries {bytes} bytes of representation metadata, which durable storage does not keep"
+            ),
+            Self::EmptySignalSet => formatter.write_str(
+                "the record set carries no semantic signal; durable storage keeps exactly one signal per record set",
             ),
         }
     }

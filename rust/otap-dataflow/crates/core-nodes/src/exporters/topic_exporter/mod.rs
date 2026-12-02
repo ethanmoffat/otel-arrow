@@ -263,7 +263,7 @@ impl TopicExporter {
         if let Some(blocked_publish) = blocked_publish {
             let _ = Self::record_attempt_result::<()>(
                 metrics,
-                blocked_publish.data.signal_type(),
+                blocked_publish.attempt.signal(),
                 blocked_publish.attempt,
                 Err(TopicAttemptError::Rejected(TopicRejectionReason::Shutdown)),
             )
@@ -276,7 +276,9 @@ impl TopicExporter {
                 .await?;
         }
         for (_, data) in pending_messages.drain() {
-            metrics.record_tracked(data.signal_type(), TopicTrackedResult::Shutdown);
+            if let Some(signal) = data.single_signal() {
+                metrics.record_tracked(signal, TopicTrackedResult::Shutdown);
+            }
             effect_handler
                 .notify_nack(NackMsg::new(
                     "topic exporter shutdown before downstream ack",
@@ -321,12 +323,12 @@ impl TopicExporter {
 
     fn start_attempt(
         metrics: &TopicExporterMetrics,
+        signal: SignalType,
         data: &mut OtapPdata,
-    ) -> (SignalType, ExporterAttempt) {
-        let signal = data.signal_type();
+    ) -> ExporterAttempt {
         let mut attempt = metrics.boundary.attempt(signal);
         attempt.set_item_count_with(|| data.num_items() as u64);
-        (signal, attempt)
+        attempt
     }
 
     fn record_attempt_result<T>(
@@ -362,26 +364,32 @@ impl TopicExporter {
         effect_handler: &EffectHandler<OtapPdata>,
         metrics: &mut TopicExporterMetrics,
     ) -> Result<(), Error> {
-        let signal = data.signal_type();
+        let result = match &outcome {
+            TrackedPublishOutcome::Ack => TopicTrackedResult::Ack,
+            TrackedPublishOutcome::Nack { .. } => TopicTrackedResult::Nack,
+            TrackedPublishOutcome::TimedOut => TopicTrackedResult::Timeout,
+            TrackedPublishOutcome::TopicClosed => TopicTrackedResult::TopicClosed,
+        };
+        // Tracked outcomes are counted per signal; pdata without exactly one
+        // signal is not counted.
+        if let Some(signal) = data.single_signal() {
+            metrics.record_tracked(signal, result);
+        }
         match outcome {
             TrackedPublishOutcome::Ack => {
-                metrics.record_tracked(signal, TopicTrackedResult::Ack);
                 effect_handler.notify_ack(AckMsg::new(data)).await?;
             }
             TrackedPublishOutcome::Nack { reason } => {
-                metrics.record_tracked(signal, TopicTrackedResult::Nack);
                 effect_handler
                     .notify_nack(NackMsg::new(reason.as_ref(), data))
                     .await?;
             }
             TrackedPublishOutcome::TimedOut => {
-                metrics.record_tracked(signal, TopicTrackedResult::Timeout);
                 effect_handler
                     .notify_nack(NackMsg::new("topic publish outcome timed out", data))
                     .await?;
             }
             TrackedPublishOutcome::TopicClosed => {
-                metrics.record_tracked(signal, TopicTrackedResult::TopicClosed);
                 effect_handler
                     .notify_nack(NackMsg::new("topic closed", data))
                     .await?;
@@ -412,7 +420,16 @@ impl TopicExporter {
         // consumer until the message reaches a terminal outcome.
         let should_track_end_to_end = ack_propagation_mode == TopicAckPropagationMode::Auto
             && (routing_key.is_some() || data.has_ack_or_nack_interests());
-        let (signal, attempt) = Self::start_attempt(metrics, &mut data);
+        let signal = match data.require_single_signal() {
+            Ok(signal) => signal,
+            Err(error) => {
+                effect_handler
+                    .notify_nack(NackMsg::new_permanent(error.to_string(), data))
+                    .await?;
+                return Ok(None);
+            }
+        };
+        let attempt = Self::start_attempt(metrics, signal, &mut data);
 
         match queue_on_full {
             TopicQueueOnFullPolicy::Block => {
@@ -672,16 +689,20 @@ impl Exporter<OtapPdata> for TopicExporter {
                                 // publish is already blocked inside the topic runtime, any
                                 // additional pdata surfaced this way must be rejected promptly
                                 // rather than treated as unreachable.
-                                let (signal, attempt) = Self::start_attempt(&metrics, &mut data);
-                                let _ = Self::record_attempt_result::<()>(
-                                    &mut metrics,
-                                    signal,
-                                    attempt,
-                                    Err(TopicAttemptError::Rejected(
-                                        TopicRejectionReason::Shutdown,
-                                    )),
-                                )
-                                .expect_err("shutdown publish must be refused");
+                                // Attempts are counted per signal; pdata without
+                                // exactly one signal is refused without one.
+                                if let Some(signal) = data.single_signal() {
+                                    let attempt = Self::start_attempt(&metrics, signal, &mut data);
+                                    let _ = Self::record_attempt_result::<()>(
+                                        &mut metrics,
+                                        signal,
+                                        attempt,
+                                        Err(TopicAttemptError::Rejected(
+                                            TopicRejectionReason::Shutdown,
+                                        )),
+                                    )
+                                    .expect_err("shutdown publish must be refused");
+                                }
                                 effect_handler
                                     .notify_nack(NackMsg::new(
                                         "topic exporter shutdown before topic admission",
@@ -693,7 +714,7 @@ impl Exporter<OtapPdata> for TopicExporter {
 
                         result = blocked.future.as_mut() => {
                             let blocked = blocked_publish.take().expect("blocked publish should exist");
-                            let signal = blocked.data.signal_type();
+                            let signal = blocked.attempt.signal();
                             let completion = match Self::record_attempt_result(
                                 &mut metrics,
                                 signal,

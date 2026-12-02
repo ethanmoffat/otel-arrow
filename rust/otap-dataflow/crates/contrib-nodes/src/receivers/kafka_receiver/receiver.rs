@@ -725,10 +725,9 @@ impl KafkaReceiver {
                             ));
                         },
                         Ok(NodeControlMsg::Ack(ack_msg)) => {
-                            self.metrics.record_acknowledgement(
-                                ack_msg.accepted.signal_type(),
-                                Outcome::Success,
-                            );
+                            if let Some(signal) = ack_msg.accepted.single_signal() {
+                                self.metrics.record_acknowledgement(signal, Outcome::Success);
+                            }
                             if manual_commit && !ack_msg.unwind.route.calldata.is_empty() {
                                 self.handle_terminal_offset_feedback(
                                     &ack_msg.unwind.route.calldata,
@@ -743,10 +742,9 @@ impl KafkaReceiver {
                             } else {
                                 Outcome::Failure
                             };
-                            self.metrics.record_acknowledgement(
-                                nack_msg.refused.signal_type(),
-                                outcome,
-                            );
+                            if let Some(signal) = nack_msg.refused.single_signal() {
+                                self.metrics.record_acknowledgement(signal, outcome);
+                            }
                             if !nack_msg.permanent {
                                 self.metrics.consumer.transient_nacks.inc();
                             }
@@ -937,9 +935,13 @@ impl KafkaReceiver {
 
                             match self.process_kafka(data, capture_policy) {
                                 Ok(mut otap_data) => {
-                                    let signal = otap_data.signal_type();
-                                    self.metrics
-                                        .record_message_admitted(signal, payload_bytes);
+                                    // Kafka records decode to standard telemetry,
+                                    // which always has one signal.
+                                    let signal = otap_data.single_signal();
+                                    if let Some(signal) = signal {
+                                        self.metrics
+                                            .record_message_admitted(signal, payload_bytes);
+                                    }
                                     if let Some(delivery_generation) = delivery_generation {
                                         // Track under this partition's Kafka
                                         // ownership generation so a stale revoke
@@ -967,7 +969,9 @@ impl KafkaReceiver {
                                         );
                                     }
                                     let send_result = effect_handler.send_message(otap_data).await;
-                                    self.metrics.record_message_completed(signal);
+                                    if let Some(signal) = signal {
+                                        self.metrics.record_message_completed(signal);
+                                    }
                                     send_result?;
                                 }
                                 Err(decode_err) => {

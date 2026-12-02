@@ -1481,11 +1481,11 @@ impl GenevaExporter {
     /// Trace export still uses the existing fallback/prost path.
     async fn export_payload(
         &mut self,
+        signal_type: SignalType,
         payload: OtapPayload,
         effect_handler: &EffectHandler<OtapPdata>,
         encoding_plan: &EncodingPlan,
     ) -> Result<usize, GenevaExportError> {
-        let signal_type = payload.signal_type();
         if payload.is_empty() {
             self.metrics
                 .record_skip(signal_type, GenevaExporterSkipReason::EmptyPayload);
@@ -1788,12 +1788,20 @@ impl Exporter<OtapPdata> for GenevaExporter {
                     _ = self.metrics.report(&mut metrics_reporter);
                 }
                 Message::PData(pdata) => {
-                    let signal_type = pdata.signal_type();
+                    let signal_type = match pdata.require_single_signal() {
+                        Ok(signal_type) => signal_type,
+                        Err(error) => {
+                            let nack =
+                                GenevaExportError::refused(error.to_string()).into_nack(pdata);
+                            effect_handler.notify_nack(nack).await?;
+                            continue;
+                        }
+                    };
                     let unsubmitted_attempt = self.metrics.boundary.attempt(signal_type);
                     let (delivery, payload) = pdata.into_work();
 
                     match self
-                        .export_payload(payload, &effect_handler, &encoding_plan)
+                        .export_payload(signal_type, payload, &effect_handler, &encoding_plan)
                         .await
                     {
                         Ok(batches_uploaded) => {

@@ -210,13 +210,12 @@ impl local::Processor<OtapPdata> for LogSamplingProcessor {
 
         match msg {
             Message::PData(pdata) => {
-                match pdata.signal_type() {
-                    SignalType::Logs => self.process_logs(pdata, effect_handler).await,
-                    // Metrics and traces pass through unchanged
-                    SignalType::Metrics | SignalType::Traces => {
-                        effect_handler.send_message_with_source_node(pdata).await?;
-                        Ok(())
-                    }
+                if pdata.single_signal() == Some(SignalType::Logs) {
+                    self.process_logs(pdata, effect_handler).await
+                } else {
+                    // Everything other than logs passes through unchanged.
+                    effect_handler.send_message_with_source_node(pdata).await?;
+                    Ok(())
                 }
             }
             Message::Control(ctrl) => match ctrl {

@@ -24,7 +24,7 @@ use otel_arrow_dfe_config::error::Error as ConfigError;
 use otel_arrow_dfe_config::node::NodeUserConfig;
 use otel_arrow_dfe_engine::config::ProcessorConfig;
 use otel_arrow_dfe_engine::context::PipelineContext;
-use otel_arrow_dfe_engine::control::{CallData, NodeControlMsg};
+use otel_arrow_dfe_engine::control::{CallData, NackMsg, NodeControlMsg};
 use otel_arrow_dfe_engine::error::Error;
 use otel_arrow_dfe_engine::local::processor as local;
 use otel_arrow_dfe_engine::message::Message;
@@ -334,6 +334,15 @@ impl local::Processor<OtapPdata> for DebugProcessor {
                 Ok(())
             }
             Message::PData(mut pdata) => {
+                let signal = match pdata.require_single_signal() {
+                    Ok(signal) => signal,
+                    Err(error) => {
+                        effect_handler
+                            .notify_nack(NackMsg::new_permanent(error.to_string(), pdata))
+                            .await?;
+                        return Ok(());
+                    }
+                };
                 if self.config.verbosity() == Verbosity::Detailed {
                     // Print ACK/NACK detail only in Detailed mode.
                     effect_handler.subscribe_to(
@@ -357,7 +366,6 @@ impl local::Processor<OtapPdata> for DebugProcessor {
                 }
 
                 let (_context, mut payload) = pdata.into_parts();
-                let signal = payload.signal_type();
                 if self.encoding_plan.is_none() {
                     self.encoding_plan = Some(
                         effect_handler

@@ -509,7 +509,17 @@ Ok(TerminalState::new(deadline, snapshots))
 Every exporter implementation should follow this shape:
 
 ```rust
-let signal = data.signal_type();
+// Attempts are attributed to one signal. Pdata without exactly one signal is
+// refused permanently and is not counted.
+let signal = match data.require_single_signal() {
+    Ok(signal) => signal,
+    Err(error) => {
+        effect_handler
+            .notify_nack(NackMsg::new_permanent(error.to_string(), data))
+            .await?;
+        return Ok(());
+    }
+};
 
 let completed = self
     .metrics

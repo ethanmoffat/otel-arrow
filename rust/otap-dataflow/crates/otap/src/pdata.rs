@@ -571,7 +571,7 @@ impl otel_arrow_dfe_engine::Unwindable for OtapPdata {
     }
 
     fn signal(&self) -> Option<SignalType> {
-        Some(self.signal_type())
+        self.single_signal()
     }
 
     fn drop_payload(&mut self) {
@@ -779,12 +779,6 @@ impl OtapPdata {
         Self { context, payload }
     }
 
-    /// Returns the type of signal represented by this `OtapPdata` instance.
-    #[must_use]
-    pub fn signal_type(&self) -> SignalType {
-        self.payload.signal_type()
-    }
-
     /// Returns the semantic signals carried by this pdata.
     ///
     /// Standard telemetry always carries exactly one signal.
@@ -797,6 +791,12 @@ impl OtapPdata {
     #[must_use]
     pub fn single_signal(&self) -> Option<SignalType> {
         self.payload.single_signal()
+    }
+
+    /// Returns the single semantic signal, or a typed error for a consumer
+    /// that handles exactly one signal when the pdata carries none or several.
+    pub fn require_single_signal(&self) -> Result<SignalType, CodecError> {
+        self.payload.require_single_signal()
     }
 
     /// True if the payload is empty. By definition, we can skip sending an
@@ -948,12 +948,17 @@ impl OtapPdata {
         let trigger = (node_interests & Interests::SOURCE_TAGGING) | output_interests;
         if !trigger.is_empty() {
             self.context.update_send_context(node_id, output_interests);
-            if !output_interests.is_empty() {
-                self.context.capture_signal(self.signal_type());
+            // Per-signal node metrics skip pdata without exactly one signal.
+            let signal = self.single_signal();
+            if !output_interests.is_empty()
+                && let Some(signal) = signal
+            {
+                self.context.capture_signal(signal);
             }
-            if output_interests.contains(Interests::NODE_ITEM_COUNTS) {
+            if output_interests.contains(Interests::NODE_ITEM_COUNTS)
+                && let Some(signal) = signal
+            {
                 let items = u32::try_from(self.num_items()).unwrap_or(u32::MAX);
-                let signal = self.signal_type();
                 self.context.stamp_output_items(items, signal);
             }
             if output_interests.contains(Interests::NODE_SIZE)
@@ -1493,13 +1498,18 @@ fn flow_accumulate<H: FlowMetricEffectHandler>(
     }
     data.add_flow_compute(delta_ns);
     if is_end {
-        if let Some(total) = data.take_flow_compute()
+        let total = data.take_flow_compute();
+        // Flow metrics are keyed by signal, so pdata without exactly one is not recorded.
+        let Some(signal) = data.single_signal() else {
+            return;
+        };
+        if let Some(total) = total
             && interests.contains(FlowMetricInterests::COMPUTE_DURATION)
         {
-            handler.record_flow_duration(data.signal_type(), total);
+            handler.record_flow_duration(signal, total);
         }
         if emitted_output && interests.contains(FlowMetricInterests::OUTPUT_MESSAGES) {
-            handler.record_flow_output_message(data.signal_type());
+            handler.record_flow_output_message(signal);
         }
         // num_items() is only called at flow_metric boundaries to keep
         // overhead off the per-node hot path. At the end node this
@@ -1508,13 +1518,13 @@ fn flow_accumulate<H: FlowMetricEffectHandler>(
         // including zero-item batches, although a zero-delta counter is
         // omitted from exported snapshots.
         if emitted_output && interests.contains(FlowMetricInterests::OUTPUT_ITEMS) {
-            handler.record_flow_output_items(data.signal_type(), data.num_items() as u64);
+            handler.record_flow_output_items(signal, data.num_items() as u64);
         }
         if emitted_output
             && interests.contains(FlowMetricInterests::OUTPUT_SIZE)
             && let Some(size) = data.num_bytes()
         {
-            handler.record_flow_output_size(data.signal_type(), size as u64);
+            handler.record_flow_output_size(signal, size as u64);
         }
     }
 }
@@ -1535,18 +1545,21 @@ impl FlowMetricHook for OtapPdata {
     /// every traversal, including zero-item batches, although a zero-delta
     /// counter is omitted from exported snapshots.
     fn after_processor_receive<H: FlowMetricEffectHandler>(&mut self, handler: &H) {
-        if handler.is_flow_start() {
+        // Flow metrics are keyed by signal, so pdata without exactly one is not recorded.
+        if handler.is_flow_start()
+            && let Some(signal) = self.single_signal()
+        {
             let interests = handler.flow_metric_interests();
             if interests.contains(FlowMetricInterests::INPUT_MESSAGES) {
-                handler.record_flow_input_message(self.signal_type());
+                handler.record_flow_input_message(signal);
             }
             if interests.contains(FlowMetricInterests::INPUT_ITEMS) {
-                handler.record_flow_input_items(self.signal_type(), self.num_items() as u64);
+                handler.record_flow_input_items(signal, self.num_items() as u64);
             }
             if interests.contains(FlowMetricInterests::INPUT_SIZE)
                 && let Some(size) = self.num_bytes()
             {
-                handler.record_flow_input_size(self.signal_type(), size as u64);
+                handler.record_flow_input_size(signal, size as u64);
             }
         }
     }
@@ -1682,17 +1695,21 @@ impl_message_source_ext!(
 impl otel_arrow_dfe_engine::ReceivedAtNode for OtapPdata {
     fn received_at_node(&mut self, node_id: usize, node_interests: Interests) {
         self.context.push_entry_frame(node_id, node_interests);
+        // Per-signal node metrics skip pdata without exactly one signal.
+        let signal = self.single_signal();
         if node_interests.intersects(
             Interests::NODE_INPUT_METRICS
                 | Interests::NODE_COMPLETION_DURATION
                 | Interests::NODE_ITEM_COUNTS
                 | Interests::NODE_SIZE,
-        ) {
-            self.context.capture_signal(self.signal_type());
+        ) && let Some(signal) = signal
+        {
+            self.context.capture_signal(signal);
         }
-        if node_interests.contains(Interests::NODE_ITEM_COUNTS) {
+        if node_interests.contains(Interests::NODE_ITEM_COUNTS)
+            && let Some(signal) = signal
+        {
             let items = u32::try_from(self.num_items()).unwrap_or(u32::MAX);
-            let signal = self.signal_type();
             self.context.stamp_input_items(items, signal);
         }
         if node_interests.contains(Interests::NODE_SIZE)
@@ -1819,7 +1836,7 @@ mod test {
             recovered.payload_ref().encoded_bytes().unwrap().as_ptr(),
             pointer
         );
-        assert_eq!(recovered.signal_type(), SignalType::Logs);
+        assert_eq!(recovered.single_signal(), Some(SignalType::Logs));
     }
 
     fn delivery_handler() -> LocalExporterEffectHandler<OtapPdata> {
@@ -1840,7 +1857,7 @@ mod test {
             .unwrap();
         let encoded = codec
             .admit(
-                adapted.signal_type(),
+                adapted.single_signal().expect("standard payload"),
                 adapted.encoded_bytes().unwrap().clone(),
             )
             .unwrap();
@@ -1893,7 +1910,7 @@ mod test {
                     );
                 } else {
                     assert!(returned.is_empty());
-                    assert_eq!(returned.signal_type(), work.signal_type());
+                    assert_eq!(returned.single_signal(), work.single_signal());
                 }
             }
         }
@@ -2001,7 +2018,7 @@ mod test {
                     }
                 } else {
                     assert!(returned.is_empty());
-                    assert_eq!(returned.signal_type(), SignalType::Logs);
+                    assert_eq!(returned.single_signal(), Some(SignalType::Logs));
                 }
             }
         }
@@ -2055,7 +2072,7 @@ mod test {
                     bytes.as_ptr()
                 );
                 assert_eq!(returned.payload_ref().known_item_count(), Some(9));
-                assert_eq!(returned.signal_type(), signal);
+                assert_eq!(returned.single_signal(), Some(signal));
                 assert_eq!(
                     returned.peer_addr(),
                     Some("127.0.0.1:1234".parse().unwrap())
@@ -3413,7 +3430,7 @@ mod test {
         // Payload should be dropped
         assert_eq!(ack_msg.accepted.num_items(), 0);
         assert!(ack_msg.accepted.is_empty());
-        assert_eq!(ack_msg.accepted.signal_type(), SignalType::Logs);
+        assert_eq!(ack_msg.accepted.single_signal(), Some(SignalType::Logs));
     }
 
     #[test]
@@ -3444,7 +3461,7 @@ mod test {
         // Payload should be preserved
         assert_eq!(ack_msg.accepted.num_items(), 1);
         assert!(!ack_msg.accepted.is_empty());
-        assert_eq!(ack_msg.accepted.signal_type(), SignalType::Logs);
+        assert_eq!(ack_msg.accepted.single_signal(), Some(SignalType::Logs));
     }
 
     #[test]
@@ -3470,7 +3487,7 @@ mod test {
         // Payload should be dropped
         assert_eq!(nack_msg.refused.num_items(), 0);
         assert!(nack_msg.refused.is_empty());
-        assert_eq!(nack_msg.refused.signal_type(), SignalType::Logs);
+        assert_eq!(nack_msg.refused.single_signal(), Some(SignalType::Logs));
     }
 
     #[test]
@@ -3501,7 +3518,7 @@ mod test {
         // Payload should be preserved
         assert_eq!(nack_msg.refused.num_items(), 1);
         assert!(!nack_msg.refused.is_empty());
-        assert_eq!(nack_msg.refused.signal_type(), SignalType::Logs);
+        assert_eq!(nack_msg.refused.single_signal(), Some(SignalType::Logs));
     }
 
     #[test]

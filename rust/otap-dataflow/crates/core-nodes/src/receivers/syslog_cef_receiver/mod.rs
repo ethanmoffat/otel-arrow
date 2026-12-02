@@ -1777,7 +1777,7 @@ mod tests {
     fn assert_syslog_payload(payload: &OtapPayload) {
         let codec = resolve_syslog().expect("resolve syslog codec");
         assert_eq!(payload.format(), PdataFormat::encoded(codec));
-        assert_eq!(payload.signal_type(), SignalType::Logs);
+        assert_eq!(payload.single_signal(), Some(SignalType::Logs));
         assert!(payload.encoded_bytes().is_some());
         assert!(payload.known_item_count().is_some());
     }

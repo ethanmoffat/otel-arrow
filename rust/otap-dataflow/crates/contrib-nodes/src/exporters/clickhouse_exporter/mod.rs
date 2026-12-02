@@ -153,7 +153,7 @@ impl ClickhouseExporter {
             attempt,
             result,
         } = completed;
-        let signal_type = pdata.signal_type();
+        let signal_type = attempt.signal();
 
         match result {
             Ok(written_rows) => {
@@ -203,7 +203,7 @@ fn is_invalid_protobuf(error: &error::ClickhouseExporterError) -> bool {
 
 /// Returns true when a non-empty signal cannot currently be persisted by this exporter.
 fn is_unsupported_non_empty_signal(pdata: &OtapPdata) -> bool {
-    pdata.signal_type() == SignalType::Metrics && !pdata.is_empty()
+    pdata.single_signal() == Some(SignalType::Metrics) && !pdata.is_empty()
 }
 
 /// Returns a deterministic data rejection to the nearest interested upstream node.
@@ -370,7 +370,14 @@ impl Exporter<OtapPdata> for ClickhouseExporter {
                     _ = self.ch_metrics.report(&mut metrics_reporter);
                 }
                 Message::PData(mut pdata) => {
-                    let signal_type = pdata.signal_type();
+                    let signal_type = match pdata.require_single_signal() {
+                        Ok(signal_type) => signal_type,
+                        Err(error) => {
+                            notify_permanent_rejection(&effect_handler, error.to_string(), pdata)
+                                .await?;
+                            continue;
+                        }
+                    };
                     let mut attempt = self.ch_metrics.boundary.attempt(signal_type);
                     attempt.set_item_count_with(|| pdata.num_items() as u64);
                     let input_was_native = pdata.payload_ref().format() == PdataFormat::OTAP;

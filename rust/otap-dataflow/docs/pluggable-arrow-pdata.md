@@ -80,10 +80,10 @@ as its transitional alias) carries this value next to its encoded-bytes and
 native OTAP storage. Construct it with `PdataPayload::from_pdata_arrow` or
 `From<PdataArrowRecordSet>`, borrow it with `pdata_arrow_ref`, and recover it
 with `into_pdata_arrow`. `PdataPayload::format()` reports
-`PdataFormat::PluggableArrow` for these payloads. Signal type, representation
-identity, item count, logical Arrow size, and retained memory remain available
-without protobuf or Arrow IPC serialization. Encoded bytes and native
-`OtapArrowRecords` remain the optimized storage forms.
+`PdataFormat::PluggableArrow` for these payloads. Semantic signals,
+representation identity, item count, logical Arrow size, and retained memory
+remain available without protobuf or Arrow IPC serialization. Encoded bytes
+and native `OtapArrowRecords` remain the optimized storage forms.
 `PdataPayload::representation()` exposes their compatibility identities through
 the same identity model.
 

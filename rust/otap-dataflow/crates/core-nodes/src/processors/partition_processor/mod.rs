@@ -42,6 +42,7 @@ use otel_arrow_dfe_otap::accessory::slots::Key;
 use otel_arrow_dfe_otap::pdata::{OtapPdata, PdataEffectHandlerExtension};
 #[cfg(test)]
 use otel_arrow_dfe_pdata::OtapArrowRecords;
+use otel_arrow_dfe_pdata::OtapPayloadHelpers;
 use otel_arrow_dfe_pdata_codec::OtapPayload;
 use otel_arrow_dfe_query_engine::parser::default_parser_options;
 use otel_arrow_dfe_query_engine::pipeline::partition::{PartitionValue, Partitioner};
@@ -311,7 +312,7 @@ impl Processor<OtapPdata> for PartitionProcessor {
             Message::PData(mut pdata) => {
                 // check if this batch should be pass-through based on configured signal type
                 if let Some(expected_signal_type) = &self.signal_type
-                    && pdata.signal_type() != *expected_signal_type
+                    && pdata.single_signal() != Some(*expected_signal_type)
                 {
                     effect_handler.send_message_with_source_node(pdata).await?;
                     return Ok(());
@@ -335,7 +336,7 @@ impl Processor<OtapPdata> for PartitionProcessor {
                         return Ok(());
                     }
                 };
-                let signal_type = delivery.signal_type();
+                let signal_type = otap_batch.signal_type();
                 otap_batch.decode_transport_optimized_ids()?;
                 let inbound_batch_num_items = otap_batch.num_items();
 
@@ -1114,7 +1115,7 @@ mod test {
                 let mut logs_count = 0;
                 let mut metrics_count = 0;
                 for batch in output_batches {
-                    match batch.signal_type() {
+                    match batch.single_signal().expect("standard telemetry") {
                         SignalType::Logs => logs_count += 1,
                         SignalType::Metrics => metrics_count += 1,
                         SignalType::Traces => panic!("unexpected signal type"),

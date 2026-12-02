@@ -294,8 +294,8 @@ impl local::Processor<OtapPdata> for TemporalReaggregationProcessor {
         self.debug_assert_invariants();
         let result = match msg {
             Message::PData(pdata) => {
-                match pdata.signal_type() {
-                    SignalType::Metrics => {
+                match pdata.single_signal() {
+                    Some(SignalType::Metrics) => {
                         if self.accepted_encodings.is_none() {
                             self.accepted_encodings = Some(
                                 effect_handler
@@ -313,8 +313,8 @@ impl local::Processor<OtapPdata> for TemporalReaggregationProcessor {
                         self.process_metric_pdata(effect_handler, pdata, &accepted_encodings)
                             .await?;
                     }
-                    // Non-metrics signals pass through unchanged.
-                    SignalType::Logs | SignalType::Traces => {
+                    // Everything other than metrics passes through unchanged.
+                    Some(SignalType::Logs | SignalType::Traces) | None => {
                         effect_handler.send_message_with_source_node(pdata).await?;
                     }
                 }

@@ -9,7 +9,7 @@
 //! timing, including across asynchronous sends.
 
 use super::{Context, OtapPdata, OtapPdataDecodeError};
-use otel_arrow_dfe_config::SignalType;
+use otel_arrow_dfe_config::{SignalSet, SignalType};
 use otel_arrow_dfe_pdata_codec::{CodecError, OtapPayload};
 use std::fmt;
 
@@ -36,17 +36,22 @@ impl OtapPdata {
     /// a shallow snapshot retains encoded Bytes or shared Arrow buffers; Arrow
     /// container metadata may still allocate. The delivery context never clones.
     pub fn into_work(self) -> (PdataDelivery, OtapPayload) {
-        let saved = if self.context.may_return_payload() {
-            self.payload.clone()
+        let Self {
+            context,
+            mut payload,
+        } = self;
+        let (saved, work) = if context.may_return_payload() {
+            (payload.clone(), payload)
         } else {
-            OtapPayload::empty(self.signal_type())
+            // The emptied remainder keeps the representation and semantic signals.
+            let work = payload.take_payload();
+            (payload, work)
         };
-        let Self { context, payload } = self;
         (
             PdataDelivery {
                 pdata: Self::new(context, saved),
             },
-            payload,
+            work,
         )
     }
 
@@ -56,7 +61,7 @@ impl OtapPdata {
     /// Unlike into_work, this never needs a snapshot or payload clone.
     pub fn into_delivery(mut self) -> PdataDelivery {
         if !self.context.may_return_payload() {
-            self.payload = OtapPayload::empty(self.signal_type());
+            let _ = self.take_payload();
         }
         PdataDelivery { pdata: self }
     }
@@ -74,10 +79,17 @@ impl PdataDelivery {
         &mut self.pdata.context
     }
 
-    /// Returns the original signal even when the payload was not retained.
+    /// Returns the original semantic signals even when the payload was not retained.
     #[must_use]
-    pub fn signal_type(&self) -> SignalType {
-        self.pdata.signal_type()
+    pub fn semantic_signals(&self) -> SignalSet {
+        self.pdata.semantic_signals()
+    }
+
+    /// Returns the original semantic signal when there is exactly one, even
+    /// when the payload was not retained.
+    #[must_use]
+    pub fn single_signal(&self) -> Option<SignalType> {
+        self.pdata.single_signal()
     }
 
     /// Constructs a message for Ack/Nack with the retained input, if any.

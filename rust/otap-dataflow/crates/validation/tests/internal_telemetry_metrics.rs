@@ -67,7 +67,7 @@ impl Exporter<OtapPdata> for CaptureExporter {
                 Message::PData(data) => {
                     if let Some(bytes) = data.payload_ref().encoded_bytes() {
                         assert_eq!(data.payload_ref().encoding(), Some(&PdataEncoding::OTLP));
-                        assert_eq!(data.signal_type(), SignalType::Metrics);
+                        assert_eq!(data.single_signal(), Some(SignalType::Metrics));
                         let _ = self.sender.try_send(bytes.to_vec());
                     }
                     effect_handler.notify_ack(AckMsg::new(data)).await?;

@@ -287,31 +287,32 @@ impl OTAPReceiver {
         &self,
         states: &SharedStates,
         ack: AckMsg<OtapPdata>,
-    ) -> (SignalType, RouteResponse) {
+    ) -> Option<(SignalType, RouteResponse)> {
         let calldata = ack.unwind.route.calldata;
         let resp = Ok(());
-        let signal = ack.accepted.signal_type();
+        // This receiver only produces standard telemetry, which has one signal.
+        let signal = ack.accepted.single_signal()?;
         let state = match signal {
             SignalType::Logs => states.logs.as_ref(),
             SignalType::Metrics => states.metrics.as_ref(),
             SignalType::Traces => states.traces.as_ref(),
         };
 
-        (
+        Some((
             signal,
             state
                 .map(|s| s.route_response(calldata, resp))
                 .unwrap_or(RouteResponse::None),
-        )
+        ))
     }
 
     fn route_nack_response(
         &self,
         states: &SharedStates,
         mut nack: NackMsg<OtapPdata>,
-    ) -> (SignalType, RouteResponse) {
+    ) -> Option<(SignalType, RouteResponse)> {
         let calldata = std::mem::take(&mut nack.unwind.route.calldata);
-        let signal_type = nack.refused.signal_type();
+        let signal_type = nack.refused.single_signal()?;
         let resp = Err(nack);
         let state = match signal_type {
             SignalType::Logs => states.logs.as_ref(),
@@ -319,12 +320,12 @@ impl OTAPReceiver {
             SignalType::Traces => states.traces.as_ref(),
         };
 
-        (
+        Some((
             signal_type,
             state
                 .map(|s| s.route_response(calldata, resp))
                 .unwrap_or(RouteResponse::None),
-        )
+        ))
     }
 
     fn handle_ack_response(&mut self, signal: SignalType, resp: RouteResponse) {
@@ -789,12 +790,18 @@ impl shared::Receiver<OtapPdata> for OTAPReceiver {
                             self.admission_state.apply(update);
                         }
                         Ok(NodeControlMsg::Ack(ack)) => {
-                            let (signal, response) = self.route_ack_response(&states, ack);
-                            self.handle_ack_response(signal, response);
+                            if let Some((signal, response)) =
+                                self.route_ack_response(&states, ack)
+                            {
+                                self.handle_ack_response(signal, response);
+                            }
                         }
                         Ok(NodeControlMsg::Nack(nack)) => {
-                            let (signal, response) = self.route_nack_response(&states, nack);
-                            self.handle_nack_response(signal, response);
+                            if let Some((signal, response)) =
+                                self.route_nack_response(&states, nack)
+                            {
+                                self.handle_nack_response(signal, response);
+                            }
                         }
                         Err(e) => {
                             terminal_error = Some(Error::ChannelRecvError(e));

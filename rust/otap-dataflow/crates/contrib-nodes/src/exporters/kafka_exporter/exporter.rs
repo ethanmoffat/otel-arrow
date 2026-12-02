@@ -631,7 +631,14 @@ impl KafkaExporter {
         encoding_plan: &EncodingPlan,
     ) -> Result<Option<(ExporterDeliveryFuture, SendMeta)>, KafkaExporterError> {
         let export_start = Instant::now();
-        let signal_type = pdata.signal_type();
+        let signal_type = match pdata.require_single_signal() {
+            Ok(signal_type) => signal_type,
+            Err(error) => {
+                let error = KafkaExporterError::NoSingleSignal(error);
+                let _ = reporter.nack_permanent(error.to_string(), pdata).await;
+                return Err(error);
+            }
+        };
 
         // Extract context and payload first so we can nack if config lookup fails.
         let (context, payload) = pdata.into_parts();

@@ -390,7 +390,10 @@ impl OTLPReceiver {
     }
 
     fn handle_ack(&mut self, registry: &AckRegistry, ack: AckMsg<OtapPdata>) {
-        let signal = ack.accepted.signal_type();
+        // This receiver only produces standard telemetry, which has one signal.
+        let Some(signal) = ack.accepted.single_signal() else {
+            return;
+        };
         let resp = ack::route_ack_response(registry, ack);
         let mut metrics = self.metrics.lock();
         match resp {
@@ -403,7 +406,9 @@ impl OTLPReceiver {
     }
 
     fn handle_nack(&mut self, registry: &AckRegistry, nack: NackMsg<OtapPdata>) {
-        let signal = nack.refused.signal_type();
+        let Some(signal) = nack.refused.single_signal() else {
+            return;
+        };
         let resp = ack::route_nack_response(registry, nack);
         let mut metrics = self.metrics.lock();
         match resp {
@@ -1410,7 +1415,7 @@ mod tests {
             pdata.payload_ref().encoding(),
             Some(&otel_arrow_dfe_pdata_codec::PdataEncoding::OTLP)
         );
-        assert_eq!(pdata.signal_type(), signal);
+        assert_eq!(pdata.single_signal(), Some(signal));
         pdata
             .payload_ref()
             .encoded_bytes()

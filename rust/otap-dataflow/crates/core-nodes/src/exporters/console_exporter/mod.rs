@@ -21,7 +21,7 @@ use otel_arrow_dfe_config::error::Error as ConfigError;
 use otel_arrow_dfe_config::node::NodeUserConfig;
 use otel_arrow_dfe_engine::config::ExporterConfig;
 use otel_arrow_dfe_engine::context::PipelineContext;
-use otel_arrow_dfe_engine::control::{AckMsg, NodeControlMsg};
+use otel_arrow_dfe_engine::control::{AckMsg, NackMsg, NodeControlMsg};
 use otel_arrow_dfe_engine::error::Error;
 use otel_arrow_dfe_engine::exporter::ExporterWrapper;
 use otel_arrow_dfe_engine::local::exporter::{EffectHandler, Exporter};
@@ -406,7 +406,15 @@ impl Exporter<OtapPdata> for ConsoleExporter {
                     // Resolved per payload: another pipeline can claim stdout for
                     // records after this exporter has already started.
                     let output = self.output_handle();
-                    let signal = data.signal_type();
+                    let signal = match data.require_single_signal() {
+                        Ok(signal) => signal,
+                        Err(error) => {
+                            effect_handler
+                                .notify_nack(NackMsg::new_permanent(error.to_string(), data))
+                                .await?;
+                            continue;
+                        }
+                    };
                     let completed = self
                         .metrics
                         .boundary
@@ -414,6 +422,7 @@ impl Exporter<OtapPdata> for ConsoleExporter {
                         .run(async |attempt| {
                             attempt.set_item_count_with(|| data.num_items() as u64);
                             self.export(
+                                signal,
                                 data.payload_ref(),
                                 &effect_handler,
                                 &accepted_encodings,
@@ -440,12 +449,13 @@ impl Exporter<OtapPdata> for ConsoleExporter {
 impl ConsoleExporter {
     async fn export(
         &self,
+        signal: SignalType,
         payload: &OtapPayload,
         effect_handler: &EffectHandler<OtapPdata>,
         accepted_encodings: &AcceptedEncodings,
         output: &StreamHandle,
     ) -> Result<(), ConsoleExportErrorType> {
-        match payload.signal_type() {
+        match signal {
             SignalType::Logs => {
                 self.export_logs(payload, effect_handler, accepted_encodings, output)
                     .await

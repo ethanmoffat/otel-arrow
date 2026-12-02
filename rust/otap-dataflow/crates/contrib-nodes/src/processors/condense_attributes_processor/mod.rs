@@ -649,7 +649,15 @@ impl local::Processor<OtapPdata> for CondenseAttributesProcessor {
                 }
             }
             Message::PData(pdata) => {
-                let signal = pdata.signal_type();
+                let signal = match pdata.require_single_signal() {
+                    Ok(signal) => signal,
+                    Err(error) => {
+                        effect_handler
+                            .notify_nack(NackMsg::new_permanent(error.to_string(), pdata))
+                            .await?;
+                        return Ok(());
+                    }
+                };
                 let mut input_items = 0;
                 let result = effect_handler
                     .update_otap(pdata, |records| {
@@ -1346,7 +1354,7 @@ mod condense_tests {
                     PipelineCompletionMsg::DeliverNack { nack } => {
                         let (node_id, nack) = next_nack(nack).expect("expected nack subscriber");
                         assert_eq!(node_id, 777);
-                        assert_eq!(nack.refused.signal_type(), SignalType::Metrics);
+                        assert_eq!(nack.refused.single_signal(), Some(SignalType::Metrics));
                         assert!(!nack.permanent);
                         assert_eq!(nack.refused.payload_ref().encoded_bytes(), Some(&bytes));
                         assert_eq!(

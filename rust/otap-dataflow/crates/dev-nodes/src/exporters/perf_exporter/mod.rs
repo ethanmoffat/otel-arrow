@@ -152,17 +152,20 @@ impl local::Exporter<OtapPdata> for PerfExporter {
                 }
                 Message::PData(pdata) => {
                     let export_start = Instant::now();
-                    let signal_type = pdata.signal_type();
                     let export_duration = export_start.elapsed();
 
                     // The local no-op export is complete at dequeue. Record it
                     // independently of whether the upstream Ack can be routed.
-                    self.pdata_metrics
-                        .with(SignalOutcomeAttributes {
-                            signal: signal_type,
-                            outcome: Outcome::Success,
-                        })
-                        .record(export_duration);
+                    // The metric is per signal, so pdata without exactly one
+                    // signal is acknowledged without it.
+                    if let Some(signal) = pdata.single_signal() {
+                        self.pdata_metrics
+                            .with(SignalOutcomeAttributes {
+                                signal,
+                                outcome: Outcome::Success,
+                            })
+                            .record(export_duration);
+                    }
 
                     let _ = effect_handler.notify_ack(AckMsg::new(pdata)).await?;
 

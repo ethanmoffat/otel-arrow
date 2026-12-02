@@ -471,7 +471,15 @@ impl Exporter<OtapPdata> for OTLPExporter {
                         continue;
                     }
 
-                    let signal_type = pdata.signal_type();
+                    let signal_type = match pdata.require_single_signal() {
+                        Ok(signal_type) => signal_type,
+                        Err(error) => {
+                            _ = effect_handler
+                                .notify_nack(NackMsg::new_permanent(error.to_string(), pdata))
+                                .await;
+                            continue;
+                        }
+                    };
                     let mut attempt = self.metrics.boundary.attempt(signal_type);
                     attempt.set_item_count_with(|| pdata.num_items() as u64);
                     let (context, mut payload) = pdata.into_parts();
@@ -763,19 +771,21 @@ async fn nack_without_usable_auth(
     effect_handler: &EffectHandler<OtapPdata>,
     metrics: &mut OtlpGrpcExporterMetrics,
 ) {
-    let signal_type = pdata.signal_type();
-    let mut attempt = metrics.boundary.attempt(signal_type);
-    attempt.set_item_count_with(|| pdata.num_items() as u64);
-    let completed = attempt
-        .run(async |attempt| {
-            Err::<(), _>(attempt.refused(OtlpGrpcExporterErrorType::Authentication))
-        })
-        .await;
-    let error_type = metrics
-        .boundary
-        .record(completed)
-        .expect_err("authentication attempt must fail");
-    metrics.record_failure(signal_type, error_type);
+    // Attempts are counted per signal; pdata without exactly one is not counted.
+    if let Some(signal_type) = pdata.single_signal() {
+        let mut attempt = metrics.boundary.attempt(signal_type);
+        attempt.set_item_count_with(|| pdata.num_items() as u64);
+        let completed = attempt
+            .run(async |attempt| {
+                Err::<(), _>(attempt.refused(OtlpGrpcExporterErrorType::Authentication))
+            })
+            .await;
+        let error_type = metrics
+            .boundary
+            .record(completed)
+            .expect_err("authentication attempt must fail");
+        metrics.record_failure(signal_type, error_type);
+    }
     _ = effect_handler
         .notify_nack(NackMsg::new(reason, pdata))
         .await;

@@ -863,6 +863,12 @@ impl ExporterMetrics {
 }
 
 impl ExporterAttempt {
+    /// Signal this attempt is attributed to.
+    #[must_use]
+    pub const fn signal(&self) -> SignalType {
+        self.signal
+    }
+
     /// Classifies and returns an error from the attempt closure as failed.
     pub fn failed<E>(&self, error: E) -> ErrorWithOutcome<E> {
         ErrorWithOutcome {

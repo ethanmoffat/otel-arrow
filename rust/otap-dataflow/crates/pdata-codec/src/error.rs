@@ -233,15 +233,26 @@ pub enum CodecError {
         /// Signal produced by the decoder.
         actual: otel_arrow_dfe_config::SignalType,
     },
-    /// An Arrow decoder or encoder returned a different signal.
+    /// An Arrow decoder or encoder returned different semantic signals.
     #[error("pdata Arrow codec `{representation}` produced {actual:?}, expected {expected:?}")]
     ArrowSignalChanged {
         /// Representation identity.
         representation: PdataRepresentation,
-        /// Signal supplied to the codec.
-        expected: otel_arrow_dfe_config::SignalType,
-        /// Signal produced by the codec.
-        actual: otel_arrow_dfe_config::SignalType,
+        /// Semantic signals supplied to the codec.
+        expected: otel_arrow_dfe_config::SignalSet,
+        /// Semantic signals produced by the codec.
+        actual: otel_arrow_dfe_config::SignalSet,
+    },
+    /// The operation needs exactly one semantic signal, but the pdata carries
+    /// none or several.
+    #[error(
+        "pdata representation `{representation}` carries semantic signals {signals:?}; this operation requires exactly one"
+    )]
+    SingleSignalRequired {
+        /// Representation identity.
+        representation: PdataRepresentation,
+        /// Semantic signals carried by the pdata.
+        signals: otel_arrow_dfe_config::SignalSet,
     },
     /// An Arrow encoder returned a different representation identity.
     #[error("pdata Arrow codec `{expected}` produced representation `{actual}`")]

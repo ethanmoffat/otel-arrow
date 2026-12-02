@@ -179,7 +179,8 @@ impl Processor<OtapPdata> for LogParserProcessor {
                     })?;
             }
             Message::PData(pdata) => {
-                if pdata.signal_type() != SignalType::Logs {
+                // Only logs are parsed; everything else is forwarded unchanged.
+                if pdata.single_signal() != Some(SignalType::Logs) {
                     effect_handler.send_message_with_source_node(pdata).await?;
                     return Ok(());
                 }

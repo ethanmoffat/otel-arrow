@@ -116,6 +116,7 @@ use smallvec::smallvec;
 
 use otel_arrow_dfe_otap::OTAP_PROCESSOR_FACTORIES;
 use otel_arrow_dfe_otap::pdata::{Context, OtapPdata, PdataEffectHandlerExtension};
+use otel_arrow_dfe_pdata::OtapPayloadHelpers;
 
 pub use bundle_adapter::{BundleConversionError, MAX_PLUGGABLE_TABLES, QuiverPersistenceLimit};
 use bundle_adapter::{
@@ -223,8 +224,10 @@ struct PendingBundle {
     retry_count: u32,
     /// Number of items in this bundle (0 for legacy segments without manifest counts).
     item_count: u64,
-    /// Signal type of this bundle.
-    signal_type: SignalType,
+    /// Signal type of this bundle. `None` when the bundle does not carry
+    /// exactly one signal; such bundles are not counted in per-signal item
+    /// metrics.
+    signal_type: Option<SignalType>,
 }
 
 /// Result of attempting to process a bundle with non-blocking send.
@@ -1398,8 +1401,6 @@ impl DurableBuffer {
         data: OtapPdata,
         effect_handler: &mut EffectHandler<OtapPdata>,
     ) -> Result<(), Error> {
-        let signal_type = data.signal_type();
-
         // Get the engine reference - NACK with original payload if unavailable
         let engine = match self.engine() {
             Ok((engine, _)) => Arc::clone(engine),
@@ -1423,7 +1424,7 @@ impl DurableBuffer {
         // Other inputs use recoverable native conversion before Arrow storage.
         // The adapter returns the payload on both success and failure, so it
         // can be forwarded early or returned to upstream without a copy.
-        let (context, ingest_result, payload, item_count) =
+        let (context, ingest_result, payload, item_count, signal_type) =
             if data.payload_ref().format().is_pluggable_arrow() {
                 let (context, payload) = data.into_parts();
                 let records = payload
@@ -1432,9 +1433,10 @@ impl DurableBuffer {
                 let item_count = records.num_items() as u64;
                 match PdataArrowBundleAdapter::new(records) {
                     Ok(adapter) => {
+                        let signal_type = adapter.signal_type();
                         let result = engine.ingest_with_ref(&adapter).await;
                         let payload = OtapPayload::from(adapter.into_inner());
-                        (context, result, payload, item_count)
+                        (context, result, payload, item_count, signal_type)
                     }
                     Err((error, records)) => {
                         // The record set exceeds what Quiver can persist or has
@@ -1455,9 +1457,10 @@ impl DurableBuffer {
                     }
                 }
             } else if matches!(self.config.otlp_handling, OtlpHandling::PassThrough)
-                && data.payload_ref().encoding()
-                    == Some(&otel_arrow_dfe_pdata_codec::PdataEncoding::OTLP)
+                && let Some(view) = data.payload_ref().encoded_view()
+                && view.encoding() == &otel_arrow_dfe_pdata_codec::PdataEncoding::OTLP
             {
+                let signal_type = view.signal_type();
                 let (context, payload) = data.into_parts();
                 let otlp_bytes = otel_arrow_dfe_pdata::OtlpProtoBytes::new_from_bytes(
                     signal_type,
@@ -1470,7 +1473,7 @@ impl DurableBuffer {
                         let num_items = adapter.cached_item_count();
                         let result = engine.ingest_with_ref(&adapter).await;
                         let payload = OtapPayload::from(adapter.into_inner());
-                        (context, result, payload, num_items)
+                        (context, result, payload, num_items, signal_type)
                     }
                     Err((error, original_bytes)) => {
                         self.metrics
@@ -1504,10 +1507,11 @@ impl DurableBuffer {
                 };
                 let (context, records) = arrow_pdata.into_parts();
                 let item_count = records.num_items() as u64;
+                let signal_type = records.signal_type();
                 let adapter = OtapRecordBundleAdapter::new(records);
                 let result = engine.ingest_with_ref(&adapter).await;
                 let payload = OtapPayload::from(adapter.into_inner());
-                (context, result, payload, item_count)
+                (context, result, payload, item_count, signal_type)
             };
 
         // Handle ingest result
@@ -1973,7 +1977,7 @@ impl DurableBuffer {
                 // Use the manifest-derived item count carried by the handle.
                 // This avoids re-scanning OTLP bytes on the drain path.
                 let item_count = handle.item_count();
-                let signal_type = pdata.signal_type();
+                let signal_type = pdata.single_signal();
 
                 match self.send_bundle(pdata, bundle_ref, item_count, retry_count, effect_handler) {
                     ProcessBundleResult::Sent => {
@@ -2032,7 +2036,7 @@ impl DurableBuffer {
         retry_count: u32,
         effect_handler: &mut EffectHandler<OtapPdata>,
     ) -> ProcessBundleResult {
-        let signal_type = pdata.signal_type();
+        let signal_type = pdata.single_signal();
         effect_handler.subscribe_to(
             Interests::ACKS | Interests::NACKS,
             encode_bundle_ref(bundle_ref),
@@ -2054,10 +2058,12 @@ impl DurableBuffer {
             Err(e) => return ProcessBundleResult::Error(e.into()),
         }
 
-        self.metrics
-            .items_for_signal(signal_type)
-            .produced
-            .add(item_count);
+        if let Some(signal_type) = signal_type {
+            self.metrics
+                .items_for_signal(signal_type)
+                .produced
+                .add(item_count);
+        }
         otel_debug!(
             "durable_buffer.bundle.forwarded",
             segment_seq = bundle_ref.segment_seq.raw(),
@@ -2096,7 +2102,7 @@ impl DurableBuffer {
                         handle: None,
                         retry_count: 0,
                         item_count,
-                        signal_type,
+                        signal_type: Some(signal_type),
                     },
                 );
                 self.metrics
@@ -2284,10 +2290,12 @@ impl DurableBuffer {
 
             // Permanent failures should not be retried - reject the bundle immediately
             if nack.permanent {
-                self.metrics
-                    .items_for_signal(pending.signal_type)
-                    .rejected
-                    .add(pending.item_count);
+                if let Some(signal_type) = pending.signal_type {
+                    self.metrics
+                        .items_for_signal(signal_type)
+                        .rejected
+                        .add(pending.item_count);
+                }
                 self.metrics
                     .bundles_for(BundleOutcome::PermanentlyRejected)
                     .resolved
@@ -2313,10 +2321,12 @@ impl DurableBuffer {
             // Transient failure - schedule retry with exponential backoff
             let retry_count = pending.retry_count + 1;
 
-            self.metrics
-                .items_for_signal(pending.signal_type)
-                .requeued
-                .add(pending.item_count);
+            if let Some(signal_type) = pending.signal_type {
+                self.metrics
+                    .items_for_signal(signal_type)
+                    .requeued
+                    .add(pending.item_count);
+            }
             self.metrics
                 .bundles_for(BundleOutcome::Deferred)
                 .resolved
@@ -3100,8 +3110,9 @@ mod tests {
         use otel_arrow_dfe_otap::testing::TestCallData;
         use otel_arrow_dfe_pdata::{PdataArrowRecordSet, PdataArrowTable};
 
-        let (representation, signal, root_items, tables, _) =
+        let (representation, signals, root_items, tables, _) =
             pluggable_test_records(1).into_parts();
+        let signal = signals.single_signal().expect("single-signal record set");
         let (table_id, schema_id, fingerprint, mut batches) =
             tables.into_iter().next().expect("one table").into_parts();
         batches.push(batches[0].clone());
@@ -4446,7 +4457,7 @@ mod tests {
             "durable-buffer-forward-eq-pluggable",
             OtapPdata::new_default(OtapPayload::from_pdata_arrow(records.clone())),
         );
-        assert_eq!(early.signal_type(), from_segment.signal_type());
+        assert_eq!(early.single_signal(), from_segment.single_signal());
         assert_eq!(
             early.payload_ref().format(),
             from_segment.payload_ref().format()
@@ -4463,7 +4474,7 @@ mod tests {
     fn forward_after_ingest_matches_segment_path_for_otlp_pass_through() {
         let (early, from_segment) =
             early_and_segment_outputs("durable-buffer-forward-eq-otlp", make_log_input("m-0", 0));
-        assert_eq!(early.signal_type(), from_segment.signal_type());
+        assert_eq!(early.single_signal(), from_segment.single_signal());
         assert_eq!(
             early.payload_ref().format(),
             from_segment.payload_ref().format()
@@ -4491,7 +4502,7 @@ mod tests {
             "durable-buffer-forward-eq-otap",
             OtapPdata::new_default(records.into()),
         );
-        assert_eq!(early.signal_type(), from_segment.signal_type());
+        assert_eq!(early.single_signal(), from_segment.single_signal());
         assert_eq!(
             early.payload_ref().format(),
             from_segment.payload_ref().format()
@@ -4955,7 +4966,7 @@ mod tests {
 
                 let retried = ctx.drain_pdata().await;
                 assert_eq!(retried.len(), 1, "wakeup should resume retry delivery");
-                assert_eq!(retried[0].signal_type(), SignalType::Logs);
+                assert_eq!(retried[0].single_signal(), Some(SignalType::Logs));
             })
             .validate(|_| async {});
     }
@@ -5248,7 +5259,7 @@ mod tests {
                     1,
                     "shutdown drain should forward the deferred retry bundle"
                 );
-                assert_eq!(drained[0].signal_type(), SignalType::Logs);
+                assert_eq!(drained[0].single_signal(), Some(SignalType::Logs));
             })
             .validate(|_| async {});
     }

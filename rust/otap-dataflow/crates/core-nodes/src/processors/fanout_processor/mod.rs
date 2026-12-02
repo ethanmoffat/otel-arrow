@@ -698,7 +698,7 @@ impl FanoutProcessor {
                     inflight.await_ack,
                     inflight.primary,
                     ep.origin,
-                    inflight.original_pdata.signal_type(),
+                    inflight.original_pdata.single_signal(),
                     is_valid,
                 )
             };
@@ -707,7 +707,10 @@ impl FanoutProcessor {
                 continue;
             }
 
-            self.metrics.record_timeout(idx, signal);
+            // Timeouts are counted per signal; pdata without exactly one is not counted.
+            if let Some(signal) = signal {
+                self.metrics.record_timeout(idx, signal);
+            }
             match self.handle_failure(
                 req,
                 idx,

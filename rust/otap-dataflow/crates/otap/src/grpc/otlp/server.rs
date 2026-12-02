@@ -889,7 +889,7 @@ mod tests {
                 let mut stream = tonic::Streaming::new_request(decoder, body, None, None);
                 let pdata = stream.message().await.unwrap().unwrap();
                 assert_eq!(pdata.payload_ref().encoding(), Some(&PdataEncoding::OTLP));
-                assert_eq!(pdata.signal_type(), signal);
+                assert_eq!(pdata.single_signal(), Some(signal));
                 assert_eq!(
                     pdata
                         .payload_ref()

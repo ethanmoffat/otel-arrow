@@ -331,7 +331,7 @@ impl PdataArrowTable {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PdataArrowRecordSet {
     representation: PdataRepresentation,
-    signal: SignalType,
+    signals: SignalSet,
     root_items: usize,
     tables: BTreeMap<u32, PdataArrowTable>,
     metadata: Bytes,
@@ -366,7 +366,7 @@ impl PdataArrowRecordSet {
 
         Ok(Self {
             representation,
-            signal,
+            signals: SignalSet::single(signal),
             root_items,
             tables: table_map,
             metadata: Bytes::new(),
@@ -398,16 +398,10 @@ impl PdataArrowRecordSet {
         &self.representation
     }
 
-    /// Semantic signal carried outside the representation-specific tables.
-    #[must_use]
-    pub const fn signal_type(&self) -> SignalType {
-        self.signal
-    }
-
     /// Semantic signals carried outside the representation-specific tables.
     #[must_use]
     pub const fn semantic_signals(&self) -> SignalSet {
-        SignalSet::single(self.signal)
+        self.signals
     }
 
     /// Returns the semantic signal when the record set carries exactly one.
@@ -440,21 +434,21 @@ impl PdataArrowRecordSet {
         self.tables.values()
     }
 
-    /// Consumes the record set and returns its identity, accounting, tables,
-    /// and metadata.
+    /// Consumes the record set and returns its identity, semantic signals,
+    /// accounting, tables, and metadata.
     #[must_use]
     pub fn into_parts(
         self,
     ) -> (
         PdataRepresentation,
-        SignalType,
+        SignalSet,
         usize,
         Vec<PdataArrowTable>,
         Bytes,
     ) {
         (
             self.representation,
-            self.signal,
+            self.signals,
             self.root_items,
             self.tables.into_values().collect(),
             self.metadata,
@@ -492,10 +486,13 @@ impl PdataArrowRecordSet {
         arrow_bytes.saturating_add(self.metadata.len())
     }
 
-    pub(crate) fn take_payload(&mut self) -> Self {
+    /// Takes the tables, root-item count, and metadata, leaving an empty record
+    /// set with the same representation and semantic signals behind.
+    #[must_use]
+    pub fn take_payload(&mut self) -> Self {
         Self {
             representation: self.representation.clone(),
-            signal: self.signal,
+            signals: self.signals,
             root_items: std::mem::take(&mut self.root_items),
             tables: std::mem::take(&mut self.tables),
             metadata: std::mem::take(&mut self.metadata),

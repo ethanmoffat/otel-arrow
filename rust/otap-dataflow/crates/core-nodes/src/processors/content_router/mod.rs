@@ -91,6 +91,7 @@ use otel_arrow_dfe_engine::{
 };
 use otel_arrow_dfe_otap::OTAP_PROCESSOR_FACTORIES;
 use otel_arrow_dfe_otap::pdata::{OtapPdata, PdataEffectHandlerExtension};
+use otel_arrow_dfe_pdata::OtapPayloadHelpers;
 use otel_arrow_dfe_pdata::TryFromWithOptions;
 use otel_arrow_dfe_pdata::otlp::OtlpProtoBytes;
 use otel_arrow_dfe_pdata::views::otap::OtapLogsView;
@@ -574,8 +575,6 @@ impl ContentRouter {
         pdata: &OtapPdata,
         accepted_encodings: &AcceptedEncodings,
     ) -> RouteResolution {
-        let signal_type = pdata.signal_type();
-
         let view = match effect_handler
             .view(pdata.payload_ref(), accepted_encodings)
             .await
@@ -599,7 +598,7 @@ impl ContentRouter {
                 }
             },
             PdataView::Native(arrow_records) => {
-                match signal_type {
+                match arrow_records.signal_type() {
                     // Use native OTAP Arrow view for logs (avoids clone + OTLP round-trip)
                     SignalType::Logs => self.resolve_arrow_logs_route(arrow_records.as_ref()),
                     // Metrics/Traces Arrow views not yet available -- convert to OTLP.
@@ -853,6 +852,12 @@ impl local::Processor<OtapPdata> for ContentRouter {
                 _ => Ok(()),
             },
             Message::PData(data) => {
+                if let Err(error) = data.require_single_signal() {
+                    effect_handler
+                        .notify_nack(NackMsg::new_permanent(error.to_string(), data))
+                        .await?;
+                    return Ok(());
+                }
                 if self.accepted_encodings.is_none() {
                     self.accepted_encodings =
                         Some(effect_handler.resolve_accepted_encodings(&[PdataEncoding::OTLP])?);

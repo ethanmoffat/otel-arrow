@@ -684,8 +684,8 @@ mod test {
 
         let returned = inbound.delivery.into_pdata();
         assert_eq!(
-            returned.signal_type(),
-            payload.signal_type(),
+            returned.single_signal(),
+            payload.single_signal(),
             "returned payload should match the original"
         );
     }

@@ -118,7 +118,7 @@ fn built_admission_preserves_counts_without_scanning() {
             })
             .unwrap();
         assert_eq!(payload.encoding(), Some(&EXTERNAL_ENCODING));
-        assert_eq!(payload.signal_type(), SignalType::Logs);
+        assert_eq!(payload.single_signal(), Some(SignalType::Logs));
         assert_eq!(payload.encoded_bytes().unwrap().as_ptr(), pointer);
         assert_eq!(payload.known_item_count(), Some(count));
         assert_eq!(payload.num_items(), count);

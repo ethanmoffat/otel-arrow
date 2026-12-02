@@ -771,7 +771,7 @@ mod tests {
         match completion {
             PipelineCompletionMsg::DeliverAck { mut ack } => {
                 assert_eq!(ack.accepted.num_items(), 0);
-                assert_eq!(ack.accepted.signal_type(), expected_signal);
+                assert_eq!(ack.accepted.single_signal(), Some(expected_signal));
             }
             other => panic!("expected DeliverAck, got {other:?}"),
         }

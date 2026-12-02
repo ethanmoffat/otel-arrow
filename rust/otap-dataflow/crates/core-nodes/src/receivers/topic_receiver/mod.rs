@@ -572,8 +572,8 @@ impl local::Receiver<OtapPdata> for TopicReceiver {
                     recv = subscription.recv_delivery(), if draining_deadline.is_none() => {
                         match recv {
                             Ok(RecvDelivery::Message(delivery)) => {
-                                let completed = metrics.boundary.processing().run(|_| {
-                                    let signal = delivery.envelope().payload.signal_type();
+                                let signal = delivery.envelope().payload.single_signal();
+                                let prepare = || {
                                     // Topic hop is a transport boundary: reset in-process
                                     // Ack/Nack routing context before forwarding.
                                     let mut pdata =
@@ -591,15 +591,25 @@ impl local::Receiver<OtapPdata> for TopicReceiver {
                                             &mut pdata,
                                         );
                                     }
-                                    Ok::<_, otel_arrow_dfe_otap::metrics::ErrorWithOutcome<std::convert::Infallible>>((
-                                        signal,
-                                        (delivery, pdata, tracked_message_id),
-                                    ))
-                                });
-                                let (delivery, pdata, tracked_message_id) = metrics
-                                    .boundary
-                                    .record(completed)
-                                    .expect("topic message processing is infallible");
+                                    (delivery, pdata, tracked_message_id)
+                                };
+                                let (delivery, pdata, tracked_message_id) = match signal {
+                                    Some(signal) => {
+                                        let completed = metrics.boundary.processing().run(|_| {
+                                            Ok::<_, otel_arrow_dfe_otap::metrics::ErrorWithOutcome<std::convert::Infallible>>((
+                                                signal,
+                                                prepare(),
+                                            ))
+                                        });
+                                        metrics
+                                            .boundary
+                                            .record(completed)
+                                            .expect("topic message processing is infallible")
+                                    }
+                                    // Received-message metrics are per signal, so a message
+                                    // without exactly one signal is forwarded without them.
+                                    None => prepare(),
+                                };
                                 // Use source-tag-aware send so fan-in wiring can attribute source node.
                                 match effect_handler.try_send_message_with_source_node(pdata) {
                                     Ok(()) => {

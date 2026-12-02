@@ -443,7 +443,17 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
                     mut metrics_reporter,
                 }) => _ = self.metrics.report(&mut metrics_reporter),
                 Message::PData(mut pdata) => {
-                    let signal_type = pdata.signal_type();
+                    let signal_type = match pdata.require_single_signal() {
+                        Ok(signal_type) => signal_type,
+                        Err(error) => {
+                            // Notification diagnostics are per signal, so this
+                            // refusal is not recorded there.
+                            _ = effect_handler
+                                .notify_nack(NackMsg::new_permanent(error.to_string(), pdata))
+                                .await;
+                            continue;
+                        }
+                    };
                     let mut attempt = self.metrics.boundary.attempt(signal_type);
                     attempt.set_item_count_with(|| pdata.num_items() as u64);
                     let (context, mut payload) = pdata.into_parts();
@@ -2716,7 +2726,7 @@ mod test {
                     }
 
                     for mut pdata in pdatas_received {
-                        match pdata.signal_type() {
+                        match pdata.single_signal().expect("standard telemetry") {
                             SignalType::Logs => {
                                 let pdata: OtlpProtoBytes =
                                     pdata.take_payload().try_into_with_default().unwrap();
@@ -3818,7 +3828,7 @@ mod test {
                     server_cancellation_token.cancel();
 
                     for mut pdata in pdatas_received {
-                        match pdata.signal_type() {
+                        match pdata.single_signal().expect("standard telemetry") {
                             SignalType::Logs => {
                                 let pdata: OtlpProtoBytes =
                                     pdata.take_payload().try_into_with_default().unwrap();

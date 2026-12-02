@@ -258,7 +258,9 @@ impl PdataFormat {
     ) -> Result<(), CodecError> {
         if payload.format() == self
             && match encoding {
-                Some(plan) => service.allows_encoded_forwarding(plan, payload.signal_type())?,
+                Some(plan) => {
+                    service.allows_encoded_forwarding(plan, payload.require_single_signal()?)?
+                }
                 None => true,
             }
         {
@@ -266,8 +268,7 @@ impl PdataFormat {
         }
         match self.codec() {
             None => {
-                let empty = PdataPayload::empty(payload.signal_type());
-                let original = std::mem::replace(payload, empty);
+                let original = payload.take_payload();
                 match original.try_into_otap(service) {
                     Ok(records) => {
                         *payload = records.into();
@@ -292,7 +293,7 @@ impl PdataFormat {
                         "output encoding plan does not match requested format",
                     ));
                 }
-                let signal = payload.signal_type();
+                let signal = payload.require_single_signal()?;
                 let bytes = payload.encode_bytes(service, plan)?;
                 // The encoding plan validates the output capability and signal;
                 // output-only codecs need not support receiver admission.
@@ -314,7 +315,9 @@ impl PdataFormat {
     ) -> Result<(), CodecError> {
         if payload.format() == self
             && match encoding {
-                Some(plan) => service.allows_encoded_forwarding(plan, payload.signal_type())?,
+                Some(plan) => {
+                    service.allows_encoded_forwarding(plan, payload.require_single_signal()?)?
+                }
                 None => true,
             }
         {
@@ -338,7 +341,7 @@ impl PdataFormat {
                         "output encoding plan does not match requested format",
                     ));
                 }
-                let signal = payload.signal_type();
+                let signal = payload.require_single_signal()?;
                 let bytes = payload
                     .with_encoded_output_cooperative(
                         service,
@@ -466,11 +469,11 @@ impl BatchPlan {
     }
 
     fn validate_signal(&self, payload: &PdataPayload) -> Result<(), CodecError> {
-        if !self.output.signals().contains(&payload.signal_type()) {
+        let signal = payload.require_single_signal()?;
+        if !self.output.signals().contains(&signal) {
             return Err(format_error(format!(
-                "{} does not support {:?}",
-                self.output.name(),
-                payload.signal_type()
+                "{} does not support {signal:?}",
+                self.output.name()
             )));
         }
         Ok(())
@@ -529,7 +532,7 @@ impl BatchPlan {
         let input_count = inputs.len();
         if inputs
             .iter()
-            .any(|input| input.format() != self.working || input.signal_type() != signal)
+            .any(|input| input.format() != self.working || input.single_signal() != Some(signal))
         {
             return Err(format_error("batch input was not prepared for this plan"));
         }
@@ -815,7 +818,7 @@ mod tests {
                 .zip([(&b"aabb"[..], 2), (&b"cc"[..], 1)])
             {
                 assert_eq!(output.format(), PdataFormat::encoded(codec));
-                assert_eq!(output.signal_type(), SignalType::Logs);
+                assert_eq!(output.single_signal(), Some(SignalType::Logs));
                 assert_eq!(output.encoded_bytes().unwrap().as_ref(), expected);
                 assert_eq!(output.known_item_count(), Some(count));
                 assert_eq!(plan.settings().sizer.batch_size(output).unwrap(), count);
@@ -900,7 +903,7 @@ mod tests {
         for _ in 0..2 {
             assert!(plan.prepare(&mut input, &service).is_err());
             assert_eq!(input.format(), PdataFormat::encoded(codec));
-            assert_eq!(input.signal_type(), SignalType::Logs);
+            assert_eq!(input.single_signal(), Some(SignalType::Logs));
             assert_eq!(input.known_item_count(), Some(7));
             assert_eq!(input.encoded_bytes().unwrap(), &bytes);
             assert_eq!(input.encoded_bytes().unwrap().as_ptr(), bytes.as_ptr());

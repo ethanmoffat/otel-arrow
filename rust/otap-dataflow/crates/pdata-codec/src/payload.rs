@@ -36,14 +36,6 @@ enum PayloadStorage {
 }
 
 impl PayloadStorage {
-    fn signal_type(&self) -> SignalType {
-        match self {
-            Self::Encoded(encoded) => encoded.signal_type(),
-            Self::OtapRecords(records) => records.signal_type(),
-            Self::PdataArrow(records) => records.signal_type(),
-        }
-    }
-
     fn semantic_signals(&self) -> SignalSet {
         match self {
             Self::Encoded(encoded) => SignalSet::single(encoded.signal_type()),
@@ -369,12 +361,6 @@ impl PdataPayload {
         }
     }
 
-    /// Returns the telemetry signal.
-    #[must_use]
-    pub fn signal_type(&self) -> SignalType {
-        self.storage.signal_type()
-    }
-
     /// Returns the semantic signals carried by the payload.
     ///
     /// Standard telemetry always carries exactly one signal.
@@ -387,6 +373,18 @@ impl PdataPayload {
     #[must_use]
     pub fn single_signal(&self) -> Option<SignalType> {
         self.semantic_signals().single_signal()
+    }
+
+    /// Returns the single semantic signal, or a typed error for a consumer
+    /// that handles exactly one signal when the payload carries none or several.
+    pub fn require_single_signal(&self) -> Result<SignalType, CodecError> {
+        let signals = self.semantic_signals();
+        signals
+            .single_signal()
+            .ok_or_else(|| CodecError::SingleSignalRequired {
+                representation: self.representation(),
+                signals,
+            })
     }
 
     /// Returns true when the payload is empty.
@@ -489,9 +487,9 @@ impl PdataPayload {
             PayloadStorage::OtapRecords(records) => {
                 PayloadStorage::OtapRecords(records.take_payload())
             }
-            PayloadStorage::PdataArrow(records) => PayloadStorage::PdataArrow(Box::new(
-                OtapPayloadHelpers::take_payload(&mut **records),
-            )),
+            PayloadStorage::PdataArrow(records) => {
+                PayloadStorage::PdataArrow(Box::new(records.take_payload()))
+            }
         };
         Self {
             storage: empty,
@@ -584,7 +582,8 @@ impl PdataPayload {
         consume: impl FnOnce(EncodeOutput<'_>) -> R,
         yield_to_runtime: impl FnMut() -> Y,
     ) -> Result<R, CodecError> {
-        plan.codec().require_encoder(self.signal_type())?;
+        plan.codec()
+            .require_encoder(self.require_single_signal()?)?;
         match &self.storage {
             PayloadStorage::Encoded(encoded)
                 if encoded.encoding() == plan.codec().encoding()
@@ -643,7 +642,8 @@ impl PdataPayload {
         plan: &EncodingPlan,
         consume: impl FnOnce(EncodeOutput<'_>) -> R,
     ) -> Result<R, CodecError> {
-        plan.codec().require_encoder(self.signal_type())?;
+        plan.codec()
+            .require_encoder(self.require_single_signal()?)?;
         match &mut self.storage {
             PayloadStorage::Encoded(encoded)
                 if encoded.encoding() == plan.codec().encoding()
@@ -902,7 +902,7 @@ mod tests {
             let result: Result<PdataPayload, prost::EncodeError> = message.try_into();
             let mut payload = result.unwrap();
 
-            assert_eq!(payload.signal_type(), signal);
+            assert_eq!(payload.single_signal(), Some(signal));
             assert_eq!(payload.encoding(), Some(&PdataEncoding::OTLP));
             assert_eq!(payload.encoded_bytes().unwrap().as_ref(), expected.as_ref());
             assert_eq!(payload.is_empty(), expected.is_empty());
@@ -1015,7 +1015,7 @@ mod tests {
         assert_eq!(payload.format(), PdataFormat::PluggableArrow);
         assert!(payload.format().is_pluggable_arrow());
         assert_eq!(payload.representation(), TEST_ARROW_REPRESENTATION);
-        assert_eq!(payload.signal_type(), SignalType::Logs);
+        assert_eq!(payload.single_signal(), Some(SignalType::Logs));
         assert_eq!(payload.known_item_count(), Some(3));
         assert!(payload.encoded_bytes().is_none());
         assert!(payload.otap_ref().is_none());

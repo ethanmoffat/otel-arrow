@@ -132,8 +132,8 @@ fn decode(encoded: EncodedPage) -> LogsData {
     let payload = encoded.pdata.payload_ref();
     assert_eq!(payload.encoding(), Some(&PdataEncoding::OTLP));
     assert_eq!(
-        payload.signal_type(),
-        otel_arrow_dfe_config::SignalType::Logs
+        payload.single_signal(),
+        Some(otel_arrow_dfe_config::SignalType::Logs)
     );
     let bytes = payload.encoded_bytes().expect("OTLP bytes");
     LogsData::decode(bytes.as_ref()).expect("OTLP logs should decode")

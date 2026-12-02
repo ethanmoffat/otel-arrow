@@ -740,7 +740,15 @@ impl local::Exporter<OtapPdata> for OTAPExporter {
                     //send data
                     Message::PData(pdata) => {
                         let export_started_at = Instant::now();
-                        let signal_type = pdata.signal_type();
+                        let signal_type = match pdata.require_single_signal() {
+                            Ok(signal_type) => signal_type,
+                            Err(error) => {
+                                effect_handler
+                                    .notify_nack(NackMsg::new_permanent(error.to_string(), pdata))
+                                    .await?;
+                                continue;
+                            }
+                        };
 
                         let (delivery, records) = match effect_handler
                             .prepare_otap_work(pdata)

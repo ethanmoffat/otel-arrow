@@ -727,8 +727,8 @@ fn matching_acks_reuse_encoder_and_commit_pages_through_the_receiver_loop() {
                 let payload = pdata.payload_ref();
                 assert_eq!(payload.encoding(), Some(&PdataEncoding::OTLP));
                 assert_eq!(
-                    payload.signal_type(),
-                    otel_arrow_dfe_config::SignalType::Logs
+                    payload.single_signal(),
+                    Some(otel_arrow_dfe_config::SignalType::Logs)
                 );
                 let bytes = payload.encoded_bytes().expect("OTLP bytes");
                 let logs = LogsData::decode(bytes.as_ref()).expect("valid OTLP logs");
@@ -3110,8 +3110,8 @@ fn assert_page_id(pdata: &OtapPdata, expected: u64) {
     let payload = pdata.payload_ref();
     assert_eq!(payload.encoding(), Some(&PdataEncoding::OTLP));
     assert_eq!(
-        payload.signal_type(),
-        otel_arrow_dfe_config::SignalType::Logs
+        payload.single_signal(),
+        Some(otel_arrow_dfe_config::SignalType::Logs)
     );
     let bytes = payload.encoded_bytes().expect("OTLP bytes");
     let logs = LogsData::decode(bytes.as_ref()).expect("valid OTLP logs");

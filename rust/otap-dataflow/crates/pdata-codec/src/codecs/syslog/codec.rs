@@ -1714,7 +1714,7 @@ mod tests {
         let payload = codec.admit_built(batch).unwrap();
         assert_eq!(payload.known_item_count(), Some(2));
         assert_eq!(payload.encoding(), Some(&SYSLOG_CEF_ENCODING));
-        assert_eq!(payload.signal_type(), SignalType::Logs);
+        assert_eq!(payload.single_signal(), Some(SignalType::Logs));
         let bytes = payload.encoded_bytes().unwrap();
         assert_eq!(bytes.as_ptr(), pointer);
         assert_eq!(validated_item_count(bytes).unwrap(), 2);

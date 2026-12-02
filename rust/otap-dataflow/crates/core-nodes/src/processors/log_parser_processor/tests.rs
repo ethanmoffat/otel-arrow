@@ -174,7 +174,7 @@ fn test_empty_batch_completes_locally() {
             match completion_rx.try_recv().unwrap() {
                 PipelineCompletionMsg::DeliverAck { mut ack } => {
                     assert_eq!(ack.accepted.num_items(), 0);
-                    assert_eq!(ack.accepted.signal_type(), SignalType::Logs);
+                    assert_eq!(ack.accepted.single_signal(), Some(SignalType::Logs));
                 }
                 other => panic!("unexpected completion {other:?}"),
             }

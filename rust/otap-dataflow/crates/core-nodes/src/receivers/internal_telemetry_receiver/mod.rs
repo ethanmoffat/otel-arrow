@@ -407,7 +407,10 @@ mod tests {
 
     fn decode_logs(pdata: OtapPdata) -> ExportLogsServiceRequest {
         assert_eq!(pdata.payload_ref().encoding(), Some(&PdataEncoding::OTLP));
-        assert_eq!(pdata.signal_type(), otel_arrow_dfe_config::SignalType::Logs);
+        assert_eq!(
+            pdata.single_signal(),
+            Some(otel_arrow_dfe_config::SignalType::Logs)
+        );
         let bytes = pdata
             .payload()
             .into_encoded_bytes()
@@ -418,8 +421,8 @@ mod tests {
     fn decode_metric_value(pdata: OtapPdata) -> i64 {
         assert_eq!(pdata.payload_ref().encoding(), Some(&PdataEncoding::OTLP));
         assert_eq!(
-            pdata.signal_type(),
-            otel_arrow_dfe_config::SignalType::Metrics
+            pdata.single_signal(),
+            Some(otel_arrow_dfe_config::SignalType::Metrics)
         );
         let bytes = pdata
             .payload()

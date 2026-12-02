@@ -319,7 +319,15 @@ impl Exporter<OtapPdata> for ParquetExporter {
                 }
 
                 Message::PData(pdata) => {
-                    let signal_type = pdata.signal_type();
+                    let signal_type = match pdata.require_single_signal() {
+                        Ok(signal_type) => signal_type,
+                        Err(error) => {
+                            effect_handler
+                                .notify_nack(NackMsg::new_permanent(error.to_string(), pdata))
+                                .await?;
+                            continue;
+                        }
+                    };
                     let attempt = self
                         .io_metrics
                         .as_ref()
@@ -697,7 +705,7 @@ mod test {
                     );
                     assert!(nack.permanent);
                     assert_eq!(nack.refused.peer_addr(), Some(peer));
-                    assert_eq!(nack.refused.signal_type(), SignalType::Logs);
+                    assert_eq!(nack.refused.single_signal(), Some(SignalType::Logs));
                     let payload = nack.refused.payload_ref();
                     assert_eq!(payload.encoding(), Some(codec.encoding()));
                     let recovered = payload.encoded_bytes().unwrap();

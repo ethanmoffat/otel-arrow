@@ -569,13 +569,16 @@ impl Processor<OtapPdata> for TransformProcessor {
                 }
             },
             Message::PData(pdata) => {
-                let signal = pdata.signal_type();
                 self.execution_state.reset_counters();
-                let Some(first) = self
-                    .transforms
-                    .iter()
-                    .position(|t| t.pipeline.accepts_signal_type(signal))
-                else {
+                // Transforms select by signal, so pdata without exactly one
+                // signal is never selected.
+                let signal = pdata.single_signal();
+                let first = signal.and_then(|signal| {
+                    self.transforms
+                        .iter()
+                        .position(|t| t.pipeline.accepts_signal_type(signal))
+                });
+                let Some((first, signal)) = first.zip(signal) else {
                     // Do not snapshot or decode messages that no transform selects.
                     effect_handler.send_message_with_source_node(pdata).await?;
                     return Ok(());
@@ -1081,7 +1084,7 @@ mod test {
                 match completion_rx.recv().await.expect("upstream completion") {
                     PipelineCompletionMsg::DeliverAck { mut ack } => {
                         assert_eq!(ack.accepted.num_items(), 0);
-                        assert_eq!(ack.accepted.signal_type(), SignalType::Logs);
+                        assert_eq!(ack.accepted.single_signal(), Some(SignalType::Logs));
                     }
                     other => panic!("expected DeliverAck, got {other:?}"),
                 }
@@ -1123,7 +1126,7 @@ mod test {
                 match completion_rx.recv().await.expect("upstream completion") {
                     PipelineCompletionMsg::DeliverAck { mut ack } => {
                         assert_eq!(ack.accepted.num_items(), 0);
-                        assert_eq!(ack.accepted.signal_type(), SignalType::Logs);
+                        assert_eq!(ack.accepted.single_signal(), Some(SignalType::Logs));
                     }
                     other => panic!("expected DeliverAck, got {other:?}"),
                 }

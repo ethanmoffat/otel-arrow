@@ -154,7 +154,15 @@ impl RecordsetKqlProcessor {
         mut data: OtapPdata,
         effect_handler: &mut EffectHandler<OtapPdata>,
     ) -> Result<(), Error> {
-        let signal = data.signal_type();
+        let signal = match data.require_single_signal() {
+            Ok(signal) => signal,
+            Err(error) => {
+                effect_handler
+                    .notify_nack(NackMsg::new_permanent(error.to_string(), data))
+                    .await?;
+                return Ok(());
+            }
+        };
         let input_items = data.num_items() as u64;
 
         // Encode through the pipeline runtime's reusable codec state.

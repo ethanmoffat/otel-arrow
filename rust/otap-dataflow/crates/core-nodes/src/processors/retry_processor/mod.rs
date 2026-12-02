@@ -303,25 +303,37 @@ impl RetryMetrics {
             .and_then(|()| reporter.report_measurement(&mut self.messages))
     }
 
-    fn record_retry_scheduled(&mut self, signal: SignalType) {
-        self.operational
-            .with(SignalAttributes { signal })
-            .retries_scheduled
-            .inc();
+    // Retry metrics are counted per signal. Pdata without exactly one signal
+    // is retried the same way but not counted.
+    fn record_retry_scheduled(&mut self, signal: Option<SignalType>) {
+        if let Some(signal) = signal {
+            self.operational
+                .with(SignalAttributes { signal })
+                .retries_scheduled
+                .inc();
+        }
     }
 
-    fn record_message_recovered(&mut self, signal: SignalType) {
-        self.operational
-            .with(SignalAttributes { signal })
-            .messages_recovered
-            .inc();
+    fn record_message_recovered(&mut self, signal: Option<SignalType>) {
+        if let Some(signal) = signal {
+            self.operational
+                .with(SignalAttributes { signal })
+                .messages_recovered
+                .inc();
+        }
     }
 
-    fn record_message_terminated(&mut self, signal: SignalType, reason: RetryTerminationReason) {
-        self.messages
-            .with(RetryTerminationAttributes { signal, reason })
-            .terminated
-            .inc();
+    fn record_message_terminated(
+        &mut self,
+        signal: Option<SignalType>,
+        reason: RetryTerminationReason,
+    ) {
+        if let Some(signal) = signal {
+            self.messages
+                .with(RetryTerminationAttributes { signal, reason })
+                .terminated
+                .inc();
+        }
     }
 }
 
@@ -460,7 +472,7 @@ impl RetryProcessor {
         ack: AckMsg<OtapPdata>,
         effect_handler: &mut EffectHandler<OtapPdata>,
     ) -> Result<(), Error> {
-        let signal = ack.accepted.signal_type();
+        let signal = ack.accepted.single_signal();
         // Recovery classification is best effort: malformed state must not
         // turn a successful downstream ACK into a failure.
         let recovered = RetryState::try_from(ack.unwind.route.calldata.clone())
@@ -485,7 +497,7 @@ impl RetryProcessor {
     async fn terminate_nack(
         &mut self,
         mut nack: NackMsg<OtapPdata>,
-        signal: SignalType,
+        signal: Option<SignalType>,
         reason: RetryTerminationReason,
         effect_handler: &mut EffectHandler<OtapPdata>,
     ) -> Result<(), Error> {
@@ -501,7 +513,7 @@ impl RetryProcessor {
         mut nack: NackMsg<OtapPdata>,
         effect_handler: &mut EffectHandler<OtapPdata>,
     ) -> Result<(), Error> {
-        let signal = nack.refused.signal_type();
+        let signal = nack.refused.single_signal();
 
         let mut rstate: RetryState = match nack.unwind.route.calldata.clone().try_into() {
             Err(_err) => {
@@ -635,7 +647,7 @@ impl RetryProcessor {
         data: OtapPdata,
         effect_handler: &mut EffectHandler<OtapPdata>,
     ) -> Result<(), Error> {
-        let signal = data.signal_type();
+        let signal = data.single_signal();
         match effect_handler.send_message_with_source_node(data).await {
             Ok(()) => {
                 // Request control flows downstream.

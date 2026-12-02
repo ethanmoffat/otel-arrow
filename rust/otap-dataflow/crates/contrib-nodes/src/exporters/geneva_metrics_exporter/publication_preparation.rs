@@ -37,7 +37,7 @@ fn prepare_publication_at(
     config: &Config,
     receive_time: u64,
 ) -> Result<PublicationPreparation, PrepareError> {
-    if data.signal_type() != SignalType::Metrics {
+    if data.single_signal() != Some(SignalType::Metrics) {
         return Err(PrepareError::UnsupportedPayload);
     }
     let payload = data.payload_ref();

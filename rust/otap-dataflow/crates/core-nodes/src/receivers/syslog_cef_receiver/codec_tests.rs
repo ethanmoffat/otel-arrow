@@ -70,7 +70,7 @@ async fn cooperative_failure_recovers_after_partial_progress() {
     assert!(!format!("{error:?}").contains("SECRET_TELEMETRY"));
     let (_, recovered) = error.into_parts();
     assert_eq!(recovered.peer_addr(), Some(peer));
-    assert_eq!(recovered.signal_type(), SignalType::Logs);
+    assert_eq!(recovered.single_signal(), Some(SignalType::Logs));
     assert_eq!(
         recovered.payload_ref().encoding(),
         Some(&SYSLOG_CEF_ENCODING)

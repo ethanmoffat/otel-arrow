@@ -65,6 +65,7 @@ use otel_arrow_dfe_engine::message::Message;
 use otel_arrow_dfe_engine::node::NodeId;
 use otel_arrow_dfe_engine::processor::ProcessorWrapper;
 use otel_arrow_dfe_pdata::OtapArrowRecords;
+use otel_arrow_dfe_pdata::OtapPayloadHelpers;
 use otel_arrow_dfe_pdata::TryFromWithOptions;
 #[cfg(test)]
 use otel_arrow_dfe_pdata::TryIntoWithOptions;
@@ -473,8 +474,12 @@ impl local::Processor<OtapPdata> for ResourceValidatorProcessor {
                 Ok(())
             }
             Message::PData(pdata) => {
-                let signal_type = pdata.signal_type();
-
+                if let Err(error) = pdata.require_single_signal() {
+                    effect_handler
+                        .notify_nack(NackMsg::new_permanent(error.to_string(), pdata))
+                        .await?;
+                    return Ok(());
+                }
                 if self.accepted_encodings.is_none() {
                     self.accepted_encodings =
                         Some(effect_handler.resolve_accepted_encodings(&[PdataEncoding::OTLP])?);
@@ -521,7 +526,7 @@ impl local::Processor<OtapPdata> for ResourceValidatorProcessor {
                             self.validate_traces(&trace_data, &allowed_values)
                         }
                     },
-                    PdataView::Native(arrow_records) => match signal_type {
+                    PdataView::Native(arrow_records) => match arrow_records.signal_type() {
                         SignalType::Logs => {
                             self.validate_arrow_logs(arrow_records.as_ref(), &allowed_values)
                         }

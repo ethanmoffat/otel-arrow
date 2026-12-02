@@ -168,7 +168,11 @@ impl TrafficProducer {
 
         // Otherwise we compute the leftover amount and append that on
         assert!(self.strategy.len() >= 1);
-        let leftover_signal = self.strategy.signal_at(to_keep);
+        let Some(leftover_signal) = self.strategy.signal_at(to_keep) else {
+            return Err(GenerateError::Configuration(
+                "pre-generated payload does not carry exactly one signal".to_owned(),
+            ));
+        };
         let leftover_count = (max_signals - total) as usize;
         self.strategy.truncate(to_keep);
         match self.strategy {
@@ -406,10 +410,10 @@ impl ProductionStrategy {
         }
     }
 
-    fn signal_at(&mut self, idx: usize) -> SignalType {
+    fn signal_at(&mut self, idx: usize) -> Option<SignalType> {
         match self {
-            ProductionStrategy::Fresh { shape, .. } => shape[idx].0,
-            ProductionStrategy::Replay { payloads, .. } => payloads[idx].signal_type(),
+            ProductionStrategy::Fresh { shape, .. } => Some(shape[idx].0),
+            ProductionStrategy::Replay { payloads, .. } => payloads[idx].single_signal(),
         }
     }
 }
