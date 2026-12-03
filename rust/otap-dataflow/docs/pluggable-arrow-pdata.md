@@ -136,8 +136,12 @@ returns `CodecError::SingleSignalRequired` otherwise:
   guessed signal. This covers flow metrics, node item and outcome metrics,
   channel metrics, and node-specific counters.
 
-Wiring validation already keeps pluggable Arrow content away from
-standard-only nodes, so for them this handling is a fail-closed backstop.
+Startup wiring validation keeps pluggable Arrow content away from
+standard-only nodes, including across topics, as long as each node type
+declares its contract accurately and each topic declares the representations
+it carries (see [Wiring validation](#wiring-validation)). For standard-only
+nodes this handling is a fail-closed backstop for content that reaches them
+anyway, for example from a component that declares the wrong contract.
 
 ## Waiting for outcomes in a receiver
 
@@ -223,9 +227,13 @@ Node factories declare one of these coarse startup contracts:
 - `PdataWiringContract::STANDARD` for existing OTAP/OTLP-specific nodes;
 - `PdataWiringContract::PASSTHROUGH` for nodes that preserve any
   representation;
-- `PdataWiringContract::PLUGGABLE_ARROW_SOURCE` for a future Arrow receiver; or
-- `PdataWiringContract::PLUGGABLE_ARROW_SINK` for an Arrow-only exporter; or
-- `PdataWiringContract::ACCEPT_ALL` for a representation-agnostic sink.
+- `PdataWiringContract::PLUGGABLE_ARROW_SOURCE` for a future Arrow receiver;
+- `PdataWiringContract::PLUGGABLE_ARROW_SINK` for an Arrow-only exporter;
+- `PdataWiringContract::ACCEPT_ALL` for a representation-agnostic sink; or
+- `PdataWiringContract::resolved_by(resolver)` for a node type whose contract
+  depends on its configuration. Wiring validation calls the resolver for each
+  node with the node's configuration and a `WiringContext` that lists the
+  topics visible to the pipeline and the representations each one carries.
 
 The pipeline builder propagates possible representation families through the
 graph. A pass-through processor preserves the incoming family. If pluggable
@@ -233,7 +241,8 @@ Arrow data can reach a standard-only processor or exporter, pipeline
 construction fails with `Error::IncompatiblePdataWiring`.
 
 The fan-out, retry, and signal-type router processors declare pass-through
-behavior, and the noop and topic exporters accept all representations. Other
+behavior, the noop exporter accepts all representations, and the topic
+exporter and receiver take their contracts from the topic they name. Other
 existing processors and exporters remain standard-only until they implement an
 explicit Arrow capability. The batch processor has no batching plan for
 pluggable Arrow record sets and permanently NACKs them if one reaches it.
@@ -242,14 +251,26 @@ Fan-out and retry forward a record set with an empty signal set unchanged. The
 signal-type router cannot route it, so it sends a permanent NACK with
 `NackCause::Refused` instead of picking a port.
 
+A topic declares the representation families it carries with
+`representations`: `standard` (the default), `pluggable_arrow`, or `all`:
+
+```yaml
+topics:
+  bundles:
+    representations: pluggable_arrow
+```
+
+A topic exporter accepts exactly the families of its topic, and a topic
+receiver produces exactly them, so wiring validation follows content across
+the topic hop. Publishing pluggable Arrow content to a `standard` topic, or
+following the receiver of a `pluggable_arrow` topic with a standard-only node,
+fails at startup with `Error::IncompatiblePdataWiring`. Existing topics
+without the field stay standard-only. A running engine cannot change a topic's
+`representations`; that needs a restart, like the topic's policies.
+
 Balanced, keyed balanced, and broadcast topics publish and deliver a record set
 with an empty signal set like any other pdata, and bridge its Ack or Nack back
-with the Nack's permanence and cause. The topic receiver still declares
-standard output, because a node type's wiring contract does not depend on its
-configuration and declaring pluggable Arrow output would reject existing
-topic receiver pipelines that feed standard-only processors. A node that
-follows a topic receiver carrying pluggable Arrow content must therefore accept
-every representation family, as the noop exporter does.
+with the Nack's permanence and cause.
 
 The following is a topology example only. The component URNs do not exist yet:
 

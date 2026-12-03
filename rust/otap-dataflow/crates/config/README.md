@@ -213,6 +213,7 @@ topics:
     description: "raw ingest stream"
     backend: in_memory
     impl_selection: auto
+    representations: standard
     policies:
       balanced:
         queue_capacity: 1000
@@ -233,6 +234,12 @@ topics:
 - `impl_selection`:
   - `auto`
   - `force_mixed`
+- `representations`: the pdata representation families the topic carries.
+  Startup wiring validation requires a topic exporter's input to fit them and
+  treats them as the output of every topic receiver on the topic.
+  - `standard` (default): standard OTLP and OTAP telemetry
+  - `pluggable_arrow`: pluggable Arrow record sets
+  - `all`: both
 
 Unsupported backend or policy combinations are rejected during startup topic
 declaration with explicit errors.

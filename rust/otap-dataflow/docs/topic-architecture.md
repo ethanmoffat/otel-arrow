@@ -91,7 +91,9 @@ flowchart TD
 
 - `TopicHandle` is the pure runtime API.
 - `PipelineTopicBinding` adds pipeline-scoped defaults such as
-  `queue_on_full` and `ack_propagation.mode`.
+  `queue_on_full` and `ack_propagation.mode`, and the pdata
+  `representations` the topic carries, which startup wiring validation uses
+  as the topic exporter's accepted input and the topic receiver's output.
 - `TrackedTopicPublisher` is layered on top of `TopicHandle` and adds
   bounded in-flight tracked publishes.
 - The broker stores backend-erased `TopicState<T>` instances.

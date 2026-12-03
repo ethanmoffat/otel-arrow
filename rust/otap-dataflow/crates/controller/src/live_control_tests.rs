@@ -7510,6 +7510,55 @@ fn reconcile_engine_config_rejects_when_omitted_pipeline_has_active_rollout() {
     assert_eq!(log_filter_handle.effective_level().as_str(), "warn");
 }
 
+/// Scenario: full-config reconciliation changes only the pdata
+/// representations a declared topic carries.
+/// Guarantees: reconciliation rejects the change as a topic runtime mutation
+/// that needs a restart, because running topic bindings keep the declared
+/// representations, and the committed live config is unchanged.
+#[test]
+fn reconcile_engine_config_rejects_topic_representation_change() {
+    let config_with = |representations: &str| {
+        OtelDataflowSpec::from_yaml(&format!(
+            r#"
+version: otel_dataflow/v1
+topics:
+  shared:
+    representations: {representations}
+groups:
+  g1:
+    pipelines:
+      p1:
+        policies:
+          resources:
+            core_allocation:
+              type: core_count
+              count: 1
+        nodes:
+          receiver:
+            type: "urn:test:receiver:example"
+            config: null
+          to_topic:
+            type: "urn:otel:exporter:topic"
+            config:
+              topic: shared
+        connections:
+          - from: receiver
+            to: to_topic
+"#
+        ))
+        .expect("config should parse")
+    };
+    let config = config_with("standard");
+    let runtime = test_runtime(&config);
+
+    let err = runtime
+        .reconcile_engine_config(reconcile_request(config_with("all"), true))
+        .expect_err("topic representation changes should be rejected");
+
+    assert!(matches!(err, ControlPlaneError::UnsupportedMutation { .. }));
+    assert_eq!(runtime.engine_config_snapshot(), config);
+}
+
 /// Scenario: full-config reconciliation would change an existing topic
 /// runtime profile.
 /// Guarantees: reconciliation rejects the request before starting rollout or

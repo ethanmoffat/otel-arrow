@@ -31,12 +31,15 @@ use otel_arrow_dfe_config::node::NodeKind;
 use otel_arrow_dfe_config::pipeline::PipelineConfig;
 use otel_arrow_dfe_config::pipeline_group::PipelineGroupConfig;
 use otel_arrow_dfe_config::policy::{CoreAllocation, ResolvedPolicies, ResourcesPolicy};
-use otel_arrow_dfe_config::{PipelineGroupId, PipelineId};
+use otel_arrow_dfe_config::topic::TopicSpec;
+use otel_arrow_dfe_config::{PipelineGroupId, PipelineId, TopicName};
 use otel_arrow_dfe_engine::PipelineFactory;
+use otel_arrow_dfe_engine::wiring_contract::WiringContext;
 use otel_arrow_dfe_pdata_codec::{CodecError, CodecServiceBuilder};
 use otel_arrow_dfe_telemetry::output_service::{
     OutputService, OutputServiceConfig, ShutdownOutcome,
 };
+use std::collections::HashMap;
 use std::fmt::{Debug, Display};
 use std::io::Write as _;
 use std::sync::mpsc;
@@ -106,7 +109,10 @@ pub fn apply_cli_overrides(
 /// validates their node/extension-specific config statically.
 ///
 /// Wiring validation includes per-output fanout limits and coarse pdata
-/// representation compatibility. This per-pipeline helper does not validate
+/// representation compatibility. `topics` are the topic declarations visible
+/// to the pipeline; nodes whose contract depends on a topic, such as topic
+/// exporters and receivers, take the topic's representations from them. This
+/// per-pipeline helper does not validate
 /// node rate-limiter bindings because it does not receive the effective policy
 /// catalog. Use
 /// [`validate_engine_components`] when validating a complete engine config.
@@ -118,6 +124,7 @@ pub fn validate_pipeline_components<PData: 'static + Clone + Debug>(
     pipeline_group_id: &PipelineGroupId,
     pipeline_id: &PipelineId,
     pipeline_cfg: &PipelineConfig,
+    topics: &HashMap<&TopicName, &TopicSpec>,
     factory: &PipelineFactory<PData>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     for (node_id, node_cfg) in pipeline_cfg.node_iter() {
@@ -204,7 +211,12 @@ pub fn validate_pipeline_components<PData: 'static + Clone + Debug>(
         }
     }
 
-    factory.validate_wiring_contracts(pipeline_cfg)?;
+    let wiring = WiringContext::new(pipeline_group_id.clone(), pipeline_id.clone()).with_topics(
+        topics
+            .iter()
+            .map(|(name, spec)| ((*name).clone(), spec.representations.into())),
+    );
+    factory.validate_wiring_contracts(pipeline_cfg, &wiring)?;
 
     Ok(())
 }
@@ -311,6 +323,7 @@ pub(crate) fn resolve_and_validate_engine_components<PData: 'static + Clone + De
             &resolved.pipeline_group_id,
             &resolved.pipeline_id,
             &resolved.pipeline,
+            &engine_cfg.visible_topics(&resolved.topic_scope),
             factory,
         )?;
         validate_rate_limiter_bindings(
@@ -753,6 +766,7 @@ extensions:
             &PipelineGroupId::from("g"),
             &PipelineId::from("p"),
             &pipeline_cfg,
+            &HashMap::new(),
             &factory,
         )
         .expect_err("unknown extension URN must be rejected");
@@ -800,6 +814,7 @@ connections:
             &PipelineGroupId::from("g"),
             &PipelineId::from("p"),
             &pipeline_cfg,
+            &HashMap::new(),
             &factory,
         )
         .expect_err("OTAP-only exporter must reject pluggable Arrow input");

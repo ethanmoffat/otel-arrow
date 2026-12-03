@@ -566,6 +566,7 @@ impl<
                 description: _,
                 backend,
                 impl_selection,
+                representations,
                 policies,
             } = spec;
             let declared_name = global_names
@@ -590,6 +591,7 @@ impl<
                 declared_name,
                 TopicRuntimeProfile {
                     backend: *backend,
+                    representations: *representations,
                     policies: policies.clone(),
                     selected_mode,
                 },
@@ -602,6 +604,7 @@ impl<
                     description: _,
                     backend,
                     impl_selection,
+                    representations,
                     policies,
                 } = spec;
                 let declared_name = group_names
@@ -627,6 +630,7 @@ impl<
                     declared_name,
                     TopicRuntimeProfile {
                         backend: *backend,
+                        representations: *representations,
                         policies: policies.clone(),
                         selected_mode,
                     },

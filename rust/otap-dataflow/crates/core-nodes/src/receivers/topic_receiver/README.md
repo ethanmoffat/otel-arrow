@@ -16,6 +16,11 @@ consumer groups. Pdata of any representation is forwarded unchanged, and a
 downstream NACK is bridged back to the topic with its reason, permanence and
 cause.
 
+At startup the receiver's output is the set of representations its topic
+declares with `representations` (`standard` by default). Nodes after the
+receiver must accept them; a standard-only node after a `pluggable_arrow`
+topic fails startup validation.
+
 ## Getting Started
 
 Subscribe to a declared topic with the default broadcast mode:

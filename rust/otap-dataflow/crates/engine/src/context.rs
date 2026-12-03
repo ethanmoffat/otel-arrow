@@ -17,12 +17,13 @@ use crate::listener_group::ListenerGroupSnapshot;
 use crate::memory_limiter::MemoryPressureState;
 use crate::node::NodeId as EngineNodeId;
 use crate::pdata_context::{CompiledContextBindings, NodeBindings};
+use crate::wiring_contract::{PdataRepresentationSet, WiringContext};
 use data_encoding::BASE32_NOPAD;
 use otel_arrow_dfe_config::node::NodeKind;
 use otel_arrow_dfe_config::pipeline::telemetry::TelemetryAttribute;
 use otel_arrow_dfe_config::policy::DistributionTier;
 use otel_arrow_dfe_config::{
-    NodeId as ConfigNodeId, NodeUrn, PipelineGroupId, PipelineId, PipelineKey,
+    NodeId as ConfigNodeId, NodeUrn, PipelineGroupId, PipelineId, PipelineKey, TopicName,
 };
 use otel_arrow_dfe_telemetry::InternalTelemetrySettings;
 use otel_arrow_dfe_telemetry::attributes::AttributeSetHandler;
@@ -164,6 +165,8 @@ pub struct PipelineContext {
     /// Optional pipeline-scoped topic set injected by the controller.
     /// ToDo: Make PipelineContext generic over a TopicSet type to avoid dynamic typing here.
     topic_set: Option<Arc<dyn Any + Send + Sync>>,
+    /// Representation families of each topic in `topic_set`, for wiring validation.
+    topic_representations: Option<Arc<HashMap<TopicName, PdataRepresentationSet>>>,
     // Immutable placement metadata shared across contexts for this pipeline instance.
     // Consumers should cache any needed listener plan during setup rather than cloning
     // or searching this snapshot from the per-record data path.
@@ -405,6 +408,7 @@ impl PipelineContext {
             internal_telemetry: None,
             node_names: Arc::new(HashMap::new()),
             topic_set: None,
+            topic_representations: None,
             listener_group_snapshot: Arc::new(ListenerGroupSnapshot::empty()),
             compiled_context_bindings: Arc::new(CompiledContextBindings::empty()),
             codec_registry: None,
@@ -518,7 +522,32 @@ impl PipelineContext {
         &mut self,
         topic_set: crate::topic::TopicSet<T>,
     ) {
+        let representations = topic_set
+            .topic_names()
+            .into_iter()
+            .filter_map(|name| {
+                let representations = topic_set.get(&name)?.representations();
+                Some((name, representations))
+            })
+            .collect();
+        self.topic_representations = Some(Arc::new(representations));
         self.topic_set = Some(Arc::new(topic_set));
+    }
+
+    /// Returns what wiring validation needs to know about this pipeline:
+    /// its identity and, when it has a topic set, the representation
+    /// families each topic carries.
+    #[must_use]
+    pub fn wiring_context(&self) -> WiringContext {
+        let context = WiringContext::new(self.pipeline_group_id(), self.pipeline_id());
+        match &self.topic_representations {
+            Some(topics) => context.with_topics(
+                topics
+                    .iter()
+                    .map(|(name, representations)| (name.clone(), *representations)),
+            ),
+            None => context,
+        }
     }
 
     /// Sets the controller-resolved listener-group placement snapshot.
@@ -931,6 +960,7 @@ impl PipelineContext {
             internal_telemetry: None,
             node_names: self.node_names.clone(),
             topic_set: self.topic_set.clone(),
+            topic_representations: self.topic_representations.clone(),
             listener_group_snapshot: Arc::clone(&self.listener_group_snapshot),
             compiled_context_bindings: self.compiled_context_bindings.clone(),
             codec_registry: self.codec_registry.clone(),

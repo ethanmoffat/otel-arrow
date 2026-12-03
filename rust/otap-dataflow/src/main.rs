@@ -515,6 +515,7 @@ connections:
             &pipeline_group_id,
             &pipeline_id,
             &pipeline_cfg,
+            &std::collections::HashMap::new(),
             &OTAP_PIPELINE_FACTORY,
         )
         .expect_err("semantic component validation should fail");

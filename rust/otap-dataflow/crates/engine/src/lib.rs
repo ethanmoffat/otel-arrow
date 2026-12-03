@@ -896,7 +896,7 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
             return Err(Error::EmptyPipeline);
         }
 
-        self.validate_wiring_contracts(&config)?;
+        self.validate_wiring_contracts(&config, &pipeline_ctx.wiring_context())?;
 
         let basic_runtime_metrics_enabled = telemetry_policy.runtime_metrics >= MetricLevel::Basic;
 
@@ -1353,12 +1353,20 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
     }
 
     /// Validates fanout and pdata representation contracts without creating nodes.
-    pub fn validate_wiring_contracts(&self, config: &PipelineConfig) -> Result<(), Error> {
+    ///
+    /// Contracts built with
+    /// [`PdataWiringContract::resolved_by`](wiring_contract::PdataWiringContract::resolved_by)
+    /// are resolved for each node from its configuration and `wiring`.
+    pub fn validate_wiring_contracts(
+        &self,
+        config: &PipelineConfig,
+        wiring: &wiring_contract::WiringContext,
+    ) -> Result<(), Error> {
         let mut contracts_by_node: HashMap<NodeName, wiring_contract::WiringContract> =
             HashMap::new();
 
         for (node_name, node_config) in config.node_iter() {
-            let contract = match node_config.kind() {
+            let mut contract = match node_config.kind() {
                 otel_arrow_dfe_config::node::NodeKind::Receiver => {
                     let normalized = otel_arrow_dfe_config::node_urn::validate_plugin_urn(
                         node_config.r#type.as_ref(),
@@ -1399,6 +1407,10 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                         .wiring_contract
                 }
             };
+            contract.pdata = contract
+                .pdata
+                .resolve(&node_config.config, wiring)
+                .map_err(|e| Error::ConfigError(Box::new(e)))?;
 
             _ = contracts_by_node.insert(node_name.as_ref().to_string().into(), contract);
         }

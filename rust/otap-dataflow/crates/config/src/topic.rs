@@ -106,6 +106,15 @@ impl TopicScope {
     pub(crate) fn startup_group(pipeline_group_id: PipelineGroupId) -> Self {
         Self(TopicScopeKind::StartupGroup(pipeline_group_id))
     }
+
+    /// The pipeline group whose topic declarations this scope adds to the
+    /// global ones, if any.
+    pub(crate) const fn startup_group_id(&self) -> Option<&PipelineGroupId> {
+        match &self.0 {
+            TopicScopeKind::Global => None,
+            TopicScopeKind::StartupGroup(pipeline_group_id) => Some(pipeline_group_id),
+        }
+    }
 }
 
 /// Name of a balanced-subscription consumer group.
@@ -185,6 +194,13 @@ pub struct TopicSpec {
     /// If omitted, the engine-wide default (`engine.topics.impl_selection`) applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impl_selection: Option<TopicImplSelectionPolicy>,
+    /// Pdata representation families the topic carries.
+    ///
+    /// Defaults to `standard`. Startup wiring validation requires everything a
+    /// topic exporter publishes to the topic to be in this set, and treats the
+    /// set as the output of every topic receiver subscribed to it.
+    #[serde(default)]
+    pub representations: TopicRepresentations,
     /// Topic behavior policies.
     #[serde(default)]
     pub policies: TopicPolicies,
@@ -218,6 +234,30 @@ impl std::fmt::Display for TopicBackendKind {
         let value = match self {
             Self::InMemory => "in_memory",
             Self::Quiver => "quiver",
+        };
+        f.write_str(value)
+    }
+}
+
+/// Pdata representation families a topic carries.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TopicRepresentations {
+    /// Standard OTLP and OTAP telemetry only.
+    #[default]
+    Standard,
+    /// Named, versioned pluggable Arrow record sets only.
+    PluggableArrow,
+    /// Both standard telemetry and pluggable Arrow record sets.
+    All,
+}
+
+impl std::fmt::Display for TopicRepresentations {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let value = match self {
+            Self::Standard => "standard",
+            Self::PluggableArrow => "pluggable_arrow",
+            Self::All => "all",
         };
         f.write_str(value)
     }
@@ -500,7 +540,8 @@ mod tests {
     use super::{
         SubscriptionGroupName, TopicAckPropagationMode, TopicBackendKind,
         TopicBalancedKeyedRouting, TopicBroadcastAckMode, TopicBroadcastOnLagPolicy,
-        TopicImplSelectionPolicy, TopicName, TopicQueueOnFullPolicy, TopicSpec,
+        TopicImplSelectionPolicy, TopicName, TopicQueueOnFullPolicy, TopicRepresentations,
+        TopicSpec,
     };
     use crate::error::Error;
     use serde::Deserialize;
@@ -757,6 +798,26 @@ backend: quiver
 
         let topic: TopicSpec = serde_yaml::from_str(yaml).expect("topic should parse");
         assert_eq!(topic.backend, TopicBackendKind::Quiver);
+    }
+
+    /// Scenario: topic declarations omit `representations` or set each
+    /// supported value.
+    /// Guarantees: an omitted value means standard telemetry only, so existing
+    /// configurations keep their behavior, and each value parses to its
+    /// variant.
+    #[test]
+    fn deserializes_topic_representations() {
+        let topic: TopicSpec = serde_yaml::from_str("backend: in_memory").expect("topic parses");
+        assert_eq!(topic.representations, TopicRepresentations::Standard);
+        for (value, expected) in [
+            ("standard", TopicRepresentations::Standard),
+            ("pluggable_arrow", TopicRepresentations::PluggableArrow),
+            ("all", TopicRepresentations::All),
+        ] {
+            let topic: TopicSpec =
+                serde_yaml::from_str(&format!("representations: {value}")).expect("topic parses");
+            assert_eq!(topic.representations, expected);
+        }
     }
 
     #[test]

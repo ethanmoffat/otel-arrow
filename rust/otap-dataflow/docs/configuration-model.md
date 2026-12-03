@@ -848,6 +848,7 @@ topics:
     description: "raw ingest stream"
     backend: in_memory
     impl_selection: auto
+    representations: standard
     policies:
       balanced:
         queue_capacity: 1000
@@ -874,6 +875,19 @@ Supported `impl_selection` values:
 
 - `auto`
 - `force_mixed`
+
+Supported `representations` values, the pdata representation families the
+topic carries:
+
+- `standard` (default): standard OTLP and OTAP telemetry
+- `pluggable_arrow`: pluggable Arrow record sets
+- `all`: both
+
+Startup wiring validation treats a topic's `representations` as the accepted
+input of every `exporter:topic` that publishes to it and as the output of
+every `receiver:topic` that subscribes to it, so content that the topic does
+not declare, or that a node after the topic receiver cannot accept, is
+rejected before the engine starts. Changing `representations` needs a restart.
 
 Supported `balanced.on_full` values:
 

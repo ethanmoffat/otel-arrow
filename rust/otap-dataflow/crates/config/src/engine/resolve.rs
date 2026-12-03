@@ -12,6 +12,7 @@ use crate::policy::{
 };
 use crate::topic::{TopicScope, TopicSpec};
 use crate::{PipelineGroupId, PipelineId, TopicName};
+use std::collections::HashMap;
 
 /// System pipeline-group id used by the engine to group internal telemetry pipelines.
 pub const SYSTEM_PIPELINE_GROUP_ID: &str = "system";
@@ -167,6 +168,20 @@ impl OtelDataflowSpec {
                 TopicScope::startup_group(pipeline_group_id.clone())
             }
         })
+    }
+
+    /// Returns the topic declarations visible in `scope`: the global ones,
+    /// replaced by same-named declarations of the scope's pipeline group.
+    #[must_use]
+    pub fn visible_topics(&self, scope: &TopicScope) -> HashMap<&TopicName, &TopicSpec> {
+        let mut topics: HashMap<&TopicName, &TopicSpec> = self.topics.iter().collect();
+        if let Some(group) = scope
+            .startup_group_id()
+            .and_then(|group_id| self.groups.get(group_id))
+        {
+            topics.extend(group.topics.iter());
+        }
+        topics
     }
 
     /// Resolves inherited policies and codec settings once for all pipelines.

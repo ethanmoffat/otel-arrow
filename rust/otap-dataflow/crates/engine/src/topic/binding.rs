@@ -6,6 +6,7 @@
 use std::ops::Deref;
 
 use crate::topic::handle::TopicHandle;
+use crate::wiring_contract::PdataRepresentationSet;
 use otel_arrow_dfe_config::topic::{TopicAckPropagationMode, TopicQueueOnFullPolicy};
 
 /// Pipeline-scoped topic binding with resolved wiring defaults.
@@ -13,11 +14,13 @@ use otel_arrow_dfe_config::topic::{TopicAckPropagationMode, TopicQueueOnFullPoli
 /// The binding wraps a pure [`TopicHandle`] with defaults that are resolved by
 /// the controller for one pipeline instance, such as how topic exporters should
 /// behave when balanced queues are full and whether topic receivers/exporters
-/// should bridge Ack/Nack across the topic hop by default.
+/// should bridge Ack/Nack across the topic hop by default. It also records the
+/// pdata representation families the topic is declared to carry.
 pub struct PipelineTopicBinding<T: Send + Sync + 'static> {
     handle: TopicHandle<T>,
     queue_on_full_default: TopicQueueOnFullPolicy,
     ack_propagation_mode_default: TopicAckPropagationMode,
+    representations: PdataRepresentationSet,
 }
 
 impl<T: Send + Sync + 'static> Clone for PipelineTopicBinding<T> {
@@ -26,18 +29,21 @@ impl<T: Send + Sync + 'static> Clone for PipelineTopicBinding<T> {
             handle: self.handle.clone(),
             queue_on_full_default: self.queue_on_full_default.clone(),
             ack_propagation_mode_default: self.ack_propagation_mode_default,
+            representations: self.representations,
         }
     }
 }
 
 impl<T: Send + Sync + 'static> PipelineTopicBinding<T> {
-    /// Create a binding with the default pipeline wiring policies.
+    /// Create a binding with the default pipeline wiring policies for a topic
+    /// that carries standard telemetry.
     #[must_use]
     pub fn new(handle: TopicHandle<T>) -> Self {
         Self {
             handle,
             queue_on_full_default: TopicQueueOnFullPolicy::Block,
             ack_propagation_mode_default: TopicAckPropagationMode::Disabled,
+            representations: PdataRepresentationSet::STANDARD,
         }
     }
 
@@ -48,6 +54,7 @@ impl<T: Send + Sync + 'static> PipelineTopicBinding<T> {
             handle: self.handle.clone(),
             queue_on_full_default: policy,
             ack_propagation_mode_default: self.ack_propagation_mode_default,
+            representations: self.representations,
         }
     }
 
@@ -58,6 +65,16 @@ impl<T: Send + Sync + 'static> PipelineTopicBinding<T> {
             handle: self.handle.clone(),
             queue_on_full_default: self.queue_on_full_default.clone(),
             ack_propagation_mode_default: mode,
+            representations: self.representations,
+        }
+    }
+
+    /// Return a cloned binding for a topic that carries `representations`.
+    #[must_use]
+    pub fn with_representations(&self, representations: PdataRepresentationSet) -> Self {
+        Self {
+            representations,
+            ..self.clone()
         }
     }
 
@@ -83,6 +100,12 @@ impl<T: Send + Sync + 'static> PipelineTopicBinding<T> {
     #[must_use]
     pub const fn default_ack_propagation_mode(&self) -> TopicAckPropagationMode {
         self.ack_propagation_mode_default
+    }
+
+    /// Pdata representation families the topic is declared to carry.
+    #[must_use]
+    pub const fn representations(&self) -> PdataRepresentationSet {
+        self.representations
     }
 }
 

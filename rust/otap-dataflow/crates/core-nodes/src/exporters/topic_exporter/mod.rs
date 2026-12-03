@@ -14,11 +14,11 @@ use async_trait::async_trait;
 use futures::stream::{FuturesUnordered, StreamExt};
 use linkme::distributed_slice;
 use metrics::{TopicExporterMetrics, TopicRejectionReason, TopicTrackedResult};
-use otel_arrow_dfe_config::TopicName;
 use otel_arrow_dfe_config::context::ContextEntryName;
 use otel_arrow_dfe_config::error::Error as ConfigError;
 use otel_arrow_dfe_config::node::NodeUserConfig;
 use otel_arrow_dfe_config::topic::{TopicAckPropagationMode, TopicQueueOnFullPolicy};
+use otel_arrow_dfe_config::{PipelineGroupId, PipelineId, TopicName};
 use otel_arrow_dfe_engine::config::ExporterConfig;
 use otel_arrow_dfe_engine::context::PipelineContext;
 use otel_arrow_dfe_engine::control::{AckMsg, NackMsg, NodeControlMsg};
@@ -36,6 +36,9 @@ use otel_arrow_dfe_engine::terminal_state::TerminalState;
 use otel_arrow_dfe_engine::topic::{
     PublishOutcome, RoutingKey, TopicHandle, TrackedPublishOutcome, TrackedPublishReceipt,
     TrackedTryPublishOutcome,
+};
+use otel_arrow_dfe_engine::wiring_contract::{
+    PdataOutputContract, PdataRepresentationSet, PdataWiringContract, WiringContext, WiringContract,
 };
 use otel_arrow_dfe_engine::{ConsumerEffectHandlerExtension, ExporterFactory};
 use otel_arrow_dfe_otap::OTAP_EXPORTER_FACTORIES;
@@ -124,20 +127,15 @@ pub static TOPIC_EXPORTER: ExporterFactory<OtapPdata> = ExporterFactory {
          exporter_config: &ExporterConfig,
          _capabilities: &otel_arrow_dfe_engine::capability::registry::Capabilities| {
             let config = TopicExporter::parse_config(&node_config.config)?;
-            let topic_set = pipeline.topic_set::<OtapPdata>().ok_or_else(|| {
-                ConfigError::InvalidUserConfig {
-                    error: "Topic set is not available in pipeline context".to_owned(),
-                }
-            })?;
+            let topic_set = pipeline
+                .topic_set::<OtapPdata>()
+                .ok_or_else(TopicExporter::topic_set_unavailable)?;
             let topic_binding = topic_set.get_required(&config.topic).map_err(|_| {
-                ConfigError::InvalidUserConfig {
-                    error: format!(
-                        "Unknown topic `{}` for topic exporter (pipeline `{}`/`{}`)",
-                        config.topic,
-                        pipeline.pipeline_group_id(),
-                        pipeline.pipeline_id(),
-                    ),
-                }
+                TopicExporter::unknown_topic(
+                    &config.topic,
+                    &pipeline.pipeline_group_id(),
+                    &pipeline.pipeline_id(),
+                )
             })?;
             let queue_on_full = config
                 .queue_on_full
@@ -163,8 +161,9 @@ pub static TOPIC_EXPORTER: ExporterFactory<OtapPdata> = ExporterFactory {
     context_declarations: Some(ContextDeclarationProvider::from_typed_config::<
         TopicExporterConfig,
     >()),
-    wiring_contract: otel_arrow_dfe_engine::wiring_contract::WiringContract::UNRESTRICTED
-        .with_pdata(otel_arrow_dfe_engine::wiring_contract::PdataWiringContract::ACCEPT_ALL),
+    wiring_contract: WiringContract::UNRESTRICTED.with_pdata(PdataWiringContract::resolved_by(
+        TopicExporter::resolve_pdata_contract,
+    )),
     validate_config: |config| TopicExporter::parse_config(config).map(|_| ()),
 };
 
@@ -174,6 +173,47 @@ impl TopicExporter {
         serde_json::from_value(config.clone()).map_err(|e| ConfigError::InvalidUserConfig {
             error: format!("Failed to parse topic exporter config: {e}"),
         })
+    }
+
+    fn topic_set_unavailable() -> ConfigError {
+        ConfigError::InvalidUserConfig {
+            error: "Topic set is not available in pipeline context".to_owned(),
+        }
+    }
+
+    fn unknown_topic(
+        topic: &TopicName,
+        pipeline_group_id: &PipelineGroupId,
+        pipeline_id: &PipelineId,
+    ) -> ConfigError {
+        ConfigError::InvalidUserConfig {
+            error: format!(
+                "Unknown topic `{topic}` for topic exporter (pipeline `{pipeline_group_id}`/`{pipeline_id}`)",
+            ),
+        }
+    }
+
+    /// Resolves the exporter's pdata contract during wiring validation: it
+    /// accepts exactly the representation families its topic carries.
+    fn resolve_pdata_contract(
+        config: &Value,
+        wiring: &WiringContext,
+    ) -> Result<PdataWiringContract, ConfigError> {
+        let config = Self::parse_config(config)?;
+        if !wiring.has_topics() {
+            return Err(Self::topic_set_unavailable());
+        }
+        let representations = wiring.topic_representations(&config.topic).ok_or_else(|| {
+            Self::unknown_topic(
+                &config.topic,
+                wiring.pipeline_group_id(),
+                wiring.pipeline_id(),
+            )
+        })?;
+        Ok(PdataWiringContract::new(
+            representations,
+            PdataOutputContract::Produces(PdataRepresentationSet::empty()),
+        ))
     }
 
     /// Selects the first case-insensitive header match used as the routing key.
@@ -797,6 +837,7 @@ impl Exporter<OtapPdata> for TopicExporter {
 mod tests {
     use super::{TOPIC_EXPORTER, TOPIC_EXPORTER_URN, TopicExporter};
     use otel_arrow_dfe_config::SignalSet;
+    use otel_arrow_dfe_config::error::Error as ConfigError;
     use otel_arrow_dfe_config::node::NodeUserConfig;
     use otel_arrow_dfe_config::topic::{TopicAckPropagationMode, TopicQueueOnFullPolicy};
     use otel_arrow_dfe_engine::Interests;
@@ -815,6 +856,7 @@ mod tests {
         PipelineTopicBinding, SubscriberOptions, SubscriptionMode, TopicBroadcastAckMode,
         TopicBroadcastOnLagPolicy, TopicBroker, TopicNack, TopicOptions, TopicSet,
     };
+    use otel_arrow_dfe_engine::wiring_contract::{PdataRepresentationSet, WiringContext};
     use otel_arrow_dfe_otap::pdata::OtapPdata;
     use otel_arrow_dfe_otap::testing::{TestCallData, create_test_pdata, next_ack, next_nack};
     use otel_arrow_dfe_pdata::{
@@ -849,6 +891,38 @@ mod tests {
             .position(|metric| metric.name == metric_name)
             .expect("metric exists");
         snapshot.get_metrics()[metric].to_u64_lossy()
+    }
+
+    /// Scenario: Wiring validation resolves the topic exporter's pdata
+    /// contract for a topic that carries pluggable Arrow content, for an
+    /// undeclared topic, and for a pipeline without topics.
+    /// Guarantees: The exporter accepts exactly the topic's representation
+    /// families, and an unresolvable topic fails with the configuration error
+    /// variant that node creation reports for it.
+    #[test]
+    fn resolves_pdata_contract_from_topic_representations() {
+        let contract = TOPIC_EXPORTER.wiring_contract.pdata;
+        let config = json!({"topic": "bundles"});
+        let wiring = WiringContext::new("g".into(), "p".into()).with_topics([(
+            otel_arrow_dfe_config::TopicName::parse("bundles").expect("valid topic name"),
+            PdataRepresentationSet::PLUGGABLE_ARROW,
+        )]);
+
+        let resolved = contract
+            .resolve(&config, &wiring)
+            .expect("a declared topic resolves");
+        assert_eq!(
+            resolved.accepted_inputs(),
+            PdataRepresentationSet::PLUGGABLE_ARROW
+        );
+        assert!(matches!(
+            contract.resolve(&json!({"topic": "other"}), &wiring),
+            Err(ConfigError::InvalidUserConfig { .. })
+        ));
+        assert!(matches!(
+            contract.resolve(&config, &WiringContext::new("g".into(), "p".into())),
+            Err(ConfigError::InvalidUserConfig { .. })
+        ));
     }
 
     /// Scenario: A topic exporter specifies only its required topic name.

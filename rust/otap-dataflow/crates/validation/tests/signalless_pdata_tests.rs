@@ -16,6 +16,7 @@ use otel_arrow_dfe_config::context::ContextEntryName;
 use otel_arrow_dfe_config::context::transport_headers::{
     TransportHeader, TransportHeaders, ValueKind,
 };
+use otel_arrow_dfe_config::engine::OtelDataflowSpec;
 use otel_arrow_dfe_config::node::NodeUserConfig;
 use otel_arrow_dfe_config::observed_state::{ObservedStateSettings, SendPolicy};
 use otel_arrow_dfe_config::pipeline::{PipelineConfig, PipelineConfigBuilder, PipelineType};
@@ -23,6 +24,8 @@ use otel_arrow_dfe_config::policy::{ChannelCapacityPolicy, TelemetryPolicy};
 use otel_arrow_dfe_config::{
     DeployedPipelineKey, PipelineGroupId, PipelineId, SignalSet, TopicName,
 };
+use otel_arrow_dfe_controller::startup;
+use otel_arrow_dfe_core_nodes::exporters::console_exporter::CONSOLE_EXPORTER_URN;
 use otel_arrow_dfe_core_nodes::exporters::noop_exporter::NOOP_EXPORTER_URN;
 use otel_arrow_dfe_core_nodes::exporters::topic_exporter::TOPIC_EXPORTER_URN;
 use otel_arrow_dfe_core_nodes::receivers::topic_receiver::TOPIC_RECEIVER_URN;
@@ -40,6 +43,7 @@ use otel_arrow_dfe_engine::local::receiver as local;
 use otel_arrow_dfe_engine::message::{ExporterInbox, Message};
 use otel_arrow_dfe_engine::node::NodeId;
 use otel_arrow_dfe_engine::receiver::ReceiverWrapper;
+use otel_arrow_dfe_engine::runtime_pipeline::RuntimePipeline;
 use otel_arrow_dfe_engine::shared::receiver as shared;
 use otel_arrow_dfe_engine::terminal_state::TerminalState;
 use otel_arrow_dfe_engine::testing::install_test_context_bindings;
@@ -47,7 +51,9 @@ use otel_arrow_dfe_engine::testing::receiver::TestRuntime;
 use otel_arrow_dfe_engine::topic::{
     PipelineTopicBinding, TopicAckPropagationMode, TopicBroker, TopicOptions, TopicSet,
 };
-use otel_arrow_dfe_engine::wiring_contract::{PdataWiringContract, WiringContract};
+use otel_arrow_dfe_engine::wiring_contract::{
+    PdataRepresentationSet, PdataWiringContract, WiringContract,
+};
 use otel_arrow_dfe_engine::{
     ConsumerEffectHandlerExtension, ExporterFactory, Interests, ProducerEffectHandlerExtension,
     ReceiverFactory,
@@ -70,6 +76,7 @@ use otel_arrow_dfe_pdata_codec::{OtapPayload, PdataFormat};
 use otel_arrow_dfe_state::store::ObservedStateStore;
 use otel_arrow_dfe_telemetry::InternalTelemetrySystem;
 use otel_arrow_dfe_telemetry::metrics::MetricSetSnapshot;
+use otel_arrow_dfe_telemetry::registry::{EntityKey, TelemetryRegistryHandle};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::json;
@@ -473,6 +480,7 @@ static SHARED_SIGNALLESS_RECEIVER: ReceiverFactory<OtapPdata> = ReceiverFactory 
 /// Exporter that reports every message to its fixture and then acts on its
 /// label: `permanent-*` and `transient-*` nack with distinct causes, `hold-*`
 /// is acked once the test releases held messages, and anything else is acked.
+/// It accepts only pluggable Arrow content at wiring validation.
 struct ScriptedExporter {
     name: String,
     links: Option<FixtureLinks>,
@@ -508,7 +516,8 @@ static SCRIPTED_EXPORTER: ExporterFactory<OtapPdata> = ExporterFactory {
             ))
         },
     context_declarations: None,
-    wiring_contract: WiringContract::UNRESTRICTED.with_pdata(PdataWiringContract::ACCEPT_ALL),
+    wiring_contract: WiringContract::UNRESTRICTED
+        .with_pdata(PdataWiringContract::PLUGGABLE_ARROW_SINK),
     validate_config: |_| Ok(()),
 };
 
@@ -579,6 +588,42 @@ impl Exporter<OtapPdata> for ScriptedExporter {
 
 /* -------- Pipeline harness -------- */
 
+/// Builds a pipeline the way the controller does: its context carries the
+/// topic set, and wiring validation runs before any node is created.
+fn build_pipeline(
+    registry: &TelemetryRegistryHandle,
+    group_id: &PipelineGroupId,
+    pipeline_id: &PipelineId,
+    core_id: usize,
+    config: PipelineConfig,
+    topics: Option<TopicSet<OtapPdata>>,
+) -> Result<(PipelineContext, EntityKey, RuntimePipeline<OtapPdata>), Error> {
+    let controller_ctx = ControllerContext::new(registry.clone());
+    let mut pipeline_ctx = controller_ctx.pipeline_context_with(
+        group_id.clone(),
+        pipeline_id.clone(),
+        core_id,
+        1,
+        core_id,
+    );
+    install_test_context_bindings(&mut pipeline_ctx, &OTAP_PIPELINE_FACTORY, config.clone())?;
+    if let Some(topics) = topics {
+        pipeline_ctx.set_topic_set(topics);
+    }
+    let pipeline_entity_key = pipeline_ctx.register_pipeline_entity();
+    let pipeline = OTAP_PIPELINE_FACTORY.build(
+        pipeline_ctx.clone(),
+        config,
+        ChannelCapacityPolicy::default(),
+        TelemetryPolicy::default(),
+        Default::default(),
+        std::collections::BTreeMap::new(),
+        None,
+        None,
+    )?;
+    Ok((pipeline_ctx, pipeline_entity_key, pipeline))
+}
+
 /// One pipeline running on its own thread until it is shut down.
 struct RunningPipeline {
     control: RuntimeCtrlMsgSender<OtapPdata>,
@@ -605,38 +650,11 @@ impl RunningPipeline {
         let thread = std::thread::spawn(move || {
             let telemetry_system = InternalTelemetrySystem::default();
             let registry = telemetry_system.registry();
-            let controller_ctx = ControllerContext::new(registry.clone());
-            let mut pipeline_ctx = controller_ctx.pipeline_context_with(
-                group_id.clone(),
-                pipeline_id.clone(),
-                core_id,
-                1,
-                core_id,
-            );
-            install_test_context_bindings(
-                &mut pipeline_ctx,
-                &OTAP_PIPELINE_FACTORY,
-                config.clone(),
-            )
-            .map_err(|error| error.to_string())?;
-            if let Some(topics) = topics {
-                pipeline_ctx.set_topic_set(topics);
-            }
-            let pipeline_entity_key = pipeline_ctx.register_pipeline_entity();
-            let built = OTAP_PIPELINE_FACTORY.build(
-                pipeline_ctx.clone(),
-                config,
-                channel_capacity_policy.clone(),
-                TelemetryPolicy::default(),
-                Default::default(),
-                std::collections::BTreeMap::new(),
-                None,
-                None,
-            );
-            let runtime_pipeline = match built {
-                Ok(pipeline) => {
+            let built = build_pipeline(&registry, &group_id, &pipeline_id, core_id, config, topics);
+            let (pipeline_ctx, pipeline_entity_key, runtime_pipeline) = match built {
+                Ok(built) => {
                     let _ = built_tx.send(Ok(()));
-                    pipeline
+                    built
                 }
                 Err(error) => {
                     let _ = built_tx.send(Err(error.to_string()));
@@ -863,9 +881,12 @@ fn shared_receiver_waiters_get_permanent_and_transient_nacks() {
 
 const TOPIC: &str = "signalless";
 
-/// Creates one in-memory topic, bound with Ack and Nack propagation, that
-/// producer and consumer pipelines share.
-fn topic_set(options: TopicOptions) -> (TopicBroker<OtapPdata>, TopicSet<OtapPdata>) {
+/// Creates one in-memory topic carrying `representations`, bound with Ack and
+/// Nack propagation, that producer and consumer pipelines share.
+fn topic_set(
+    options: TopicOptions,
+    representations: PdataRepresentationSet,
+) -> (TopicBroker<OtapPdata>, TopicSet<OtapPdata>) {
     let broker = TopicBroker::new();
     let name = TopicName::parse(TOPIC).expect("valid topic name");
     let handle = broker
@@ -875,7 +896,8 @@ fn topic_set(options: TopicOptions) -> (TopicBroker<OtapPdata>, TopicSet<OtapPda
     _ = topics.insert(
         name,
         PipelineTopicBinding::new(handle)
-            .with_default_ack_propagation_mode(TopicAckPropagationMode::Auto),
+            .with_default_ack_propagation_mode(TopicAckPropagationMode::Auto)
+            .with_representations(representations),
     );
     (broker, topics)
 }
@@ -910,7 +932,10 @@ fn consumer_pipeline(
 fn run_topic_ack(shared: bool) {
     let fixture_id = format!("topic-ack-{shared}");
     let mut fixture = Fixture::new(&fixture_id);
-    let (_broker, topics) = topic_set(TopicOptions::BalancedOnly { capacity: 16 });
+    let (_broker, topics) = topic_set(
+        TopicOptions::BalancedOnly { capacity: 16 },
+        PdataRepresentationSet::PLUGGABLE_ARROW,
+    );
     // The consumer subscribes while it is built, before anything is published.
     let consumer = RunningPipeline::start(
         &format!("{fixture_id}-consumer"),
@@ -938,7 +963,10 @@ fn run_topic_ack(shared: bool) {
 fn run_topic_nacks(shared: bool) {
     let fixture_id = format!("topic-nacks-{shared}");
     let mut fixture = Fixture::new(&fixture_id);
-    let (_broker, topics) = topic_set(TopicOptions::BalancedOnly { capacity: 16 });
+    let (_broker, topics) = topic_set(
+        TopicOptions::BalancedOnly { capacity: 16 },
+        PdataRepresentationSet::PLUGGABLE_ARROW,
+    );
     let consumer = RunningPipeline::start(
         &format!("{fixture_id}-consumer"),
         1,
@@ -1029,10 +1057,13 @@ fn keyed_topic_keeps_signalless_keys_sticky_and_returns_acks() {
     const PER_KEY: usize = 4;
     let fixture_id = "keyed-topic";
     let mut fixture = Fixture::new(fixture_id);
-    let (_broker, topics) = topic_set(TopicOptions::KeyedBalanced {
-        capacity: 16,
-        load_factor_percent: 125,
-    });
+    let (_broker, topics) = topic_set(
+        TopicOptions::KeyedBalanced {
+            capacity: 16,
+            load_factor_percent: 125,
+        },
+        PdataRepresentationSet::PLUGGABLE_ARROW,
+    );
     let consumers: Vec<_> = (0..2)
         .map(|index| {
             RunningPipeline::start(
@@ -1091,6 +1122,186 @@ fn keyed_topic_keeps_signalless_keys_sticky_and_returns_acks() {
     for label in labels_a.iter().chain(&labels_b) {
         assert_ack(&outcomes, label);
     }
+}
+
+/* -------- Tests: topic representations at startup -------- */
+
+const PRODUCER_YAML: &str = r#"
+      producer:
+        nodes:
+          source:
+            type: "urn:otel:receiver:signalless_test_local"
+            config: {fixture: unused, messages: []}
+          publish:
+            type: "urn:otel:exporter:topic"
+            config: {topic: signalless}
+        connections:
+          - from: source
+            to: publish
+"#;
+
+/// YAML for a pipeline `consumer` of group `g`: `topic receiver -> sink`.
+fn consumer_yaml(sink_urn: &str) -> String {
+    format!(
+        r#"
+      consumer:
+        nodes:
+          subscribe:
+            type: "urn:otel:receiver:topic"
+            config: {{topic: signalless, subscription: {{mode: balanced, group: workers}}}}
+          sink:
+            type: "{sink_urn}"
+            config: {{}}
+        connections:
+          - from: subscribe
+            to: sink
+"#
+    )
+}
+
+/// Runs controller startup validation for one global topic declared with
+/// `topic_yaml` and the pipelines of group `g`.
+fn validate_engine(topic_yaml: &str, pipelines: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let spec = OtelDataflowSpec::from_yaml(&format!(
+        "version: otel_dataflow/v1\ntopics:\n  {TOPIC}: {topic_yaml}\ngroups:\n  g:\n    pipelines:{pipelines}"
+    ))
+    .expect("engine config parses");
+    startup::validate_engine_components(&spec, &OTAP_PIPELINE_FACTORY)
+}
+
+/// Builds one pipeline of group `g` against `topics` without running it.
+fn build_with_topics(
+    pipeline_id: &str,
+    config: impl FnOnce(&PipelineGroupId, &PipelineId) -> PipelineConfig,
+    topics: TopicSet<OtapPdata>,
+) -> Result<(), Error> {
+    let group_id: PipelineGroupId = "g".into();
+    let pipeline_id: PipelineId = pipeline_id.to_owned().into();
+    let config = config(&group_id, &pipeline_id);
+    let registry = InternalTelemetrySystem::default().registry();
+    build_pipeline(&registry, &group_id, &pipeline_id, 0, config, Some(topics)).map(|_| ())
+}
+
+/// Asserts that startup rejected `node` because pluggable Arrow content can
+/// reach it while it accepts only `accepted`.
+fn assert_rejects_pluggable(error: &Error, node: &str, accepted: PdataRepresentationSet) {
+    match error {
+        Error::IncompatiblePdataWiring {
+            node: rejected,
+            incoming,
+            accepted: rejected_accepts,
+        } => {
+            assert_eq!(rejected.as_ref(), node);
+            assert_eq!(*incoming, PdataRepresentationSet::PLUGGABLE_ARROW);
+            assert_eq!(*rejected_accepts, accepted);
+        }
+        other => panic!("expected incompatible wiring at `{node}`, got {other:?}"),
+    }
+}
+
+fn static_error(result: Result<(), Box<dyn std::error::Error>>) -> Error {
+    let error = result.expect_err("startup validation must fail");
+    match error.downcast::<Error>() {
+        Ok(error) => *error,
+        Err(other) => panic!("expected an engine error, got {other}"),
+    }
+}
+
+/// Scenario: a topic declared without `representations` is published to by a
+/// receiver that produces pluggable Arrow record sets; controller startup
+/// validation checks the engine configuration and the engine builds the
+/// pipeline against a topic binding with default settings.
+/// Guarantees: both reject the topic exporter with an incompatible-wiring
+/// error before any node runs, so an undeclared topic stays standard-only.
+#[test]
+fn standard_topic_rejects_pluggable_publisher_at_startup() {
+    assert_rejects_pluggable(
+        &static_error(validate_engine("{}", PRODUCER_YAML)),
+        "publish",
+        PdataRepresentationSet::STANDARD,
+    );
+
+    let broker = TopicBroker::<OtapPdata>::new();
+    let name = TopicName::parse(TOPIC).expect("valid topic name");
+    let handle = broker
+        .create_in_memory_topic(name.clone(), TopicOptions::BalancedOnly { capacity: 16 })
+        .expect("topic is created");
+    let topics = TopicSet::new("signalless");
+    _ = topics.insert(name, PipelineTopicBinding::new(handle));
+    let error = build_with_topics(
+        "producer",
+        producer_pipeline(
+            LOCAL_RECEIVER_URN,
+            receiver_config("unused", &[]),
+            json!({"topic": TOPIC}),
+        ),
+        topics,
+    )
+    .expect_err("build must fail");
+    assert_rejects_pluggable(&error, "exporter", PdataRepresentationSet::STANDARD);
+}
+
+/// Scenario: a topic declared `pluggable_arrow` carries record sets from a
+/// pluggable Arrow receiver to a topic receiver followed by an exporter that
+/// accepts only pluggable Arrow content.
+/// Guarantees: controller startup validation and pipeline build accept both
+/// the publishing and the consuming pipeline.
+#[test]
+fn pluggable_topic_accepts_pluggable_only_node_after_receiver() {
+    let pipelines = format!("{PRODUCER_YAML}{}", consumer_yaml(SCRIPTED_EXPORTER_URN));
+    validate_engine("{representations: pluggable_arrow}", &pipelines)
+        .expect("startup validation accepts the pipelines");
+
+    let (_broker, topics) = topic_set(
+        TopicOptions::BalancedOnly { capacity: 16 },
+        PdataRepresentationSet::PLUGGABLE_ARROW,
+    );
+    build_with_topics(
+        "consumer",
+        consumer_pipeline(SCRIPTED_EXPORTER_URN, None),
+        topics.clone(),
+    )
+    .expect("the consumer builds");
+    build_with_topics(
+        "producer",
+        producer_pipeline(
+            LOCAL_RECEIVER_URN,
+            receiver_config("unused", &[]),
+            json!({"topic": TOPIC}),
+        ),
+        topics,
+    )
+    .expect("the producer builds");
+}
+
+/// Scenario: a topic declared `pluggable_arrow` is consumed by a topic
+/// receiver followed by the standard-only console exporter.
+/// Guarantees: controller startup validation and pipeline build reject the
+/// console exporter with an incompatible-wiring error instead of letting
+/// pluggable Arrow content reach it.
+#[test]
+fn pluggable_topic_rejects_standard_only_node_after_receiver_at_startup() {
+    let pipelines = format!("{PRODUCER_YAML}{}", consumer_yaml(CONSOLE_EXPORTER_URN));
+    assert_rejects_pluggable(
+        &static_error(validate_engine(
+            "{representations: pluggable_arrow}",
+            &pipelines,
+        )),
+        "sink",
+        PdataRepresentationSet::STANDARD,
+    );
+
+    let (_broker, topics) = topic_set(
+        TopicOptions::BalancedOnly { capacity: 16 },
+        PdataRepresentationSet::PLUGGABLE_ARROW,
+    );
+    let error = build_with_topics(
+        "consumer",
+        consumer_pipeline(CONSOLE_EXPORTER_URN, Some(json!({}))),
+        topics,
+    )
+    .expect_err("build must fail");
+    assert_rejects_pluggable(&error, "exporter", PdataRepresentationSet::STANDARD);
 }
 
 /* -------- Tests: receiver drain and shutdown -------- */

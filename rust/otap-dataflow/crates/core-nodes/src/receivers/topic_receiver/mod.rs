@@ -12,12 +12,12 @@ mod metrics;
 use async_trait::async_trait;
 use linkme::distributed_slice;
 use otel_arrow_dfe_channel::error::SendError;
-use otel_arrow_dfe_config::TopicName;
 use otel_arrow_dfe_config::error::Error as ConfigError;
 use otel_arrow_dfe_config::node::NodeUserConfig;
 use otel_arrow_dfe_config::topic::{
     SubscriptionGroupName, TopicAckPropagationMode, TopicBroadcastOnLagPolicy,
 };
+use otel_arrow_dfe_config::{PipelineGroupId, PipelineId, TopicName};
 use otel_arrow_dfe_engine::ReceiverFactory;
 use otel_arrow_dfe_engine::config::ReceiverConfig;
 use otel_arrow_dfe_engine::context::PipelineContext;
@@ -29,6 +29,9 @@ use otel_arrow_dfe_engine::receiver::ReceiverWrapper;
 use otel_arrow_dfe_engine::terminal_state::TerminalState;
 use otel_arrow_dfe_engine::topic::{
     Delivery, RecvDelivery, SubscriberOptions, Subscription, SubscriptionMode, TopicNack,
+};
+use otel_arrow_dfe_engine::wiring_contract::{
+    PdataOutputContract, PdataRepresentationSet, PdataWiringContract, WiringContext, WiringContract,
 };
 use otel_arrow_dfe_engine::{
     Interests, MessageSourceLocalEffectHandlerExtension, ProducerEffectHandlerExtension,
@@ -114,20 +117,15 @@ pub static TOPIC_RECEIVER: ReceiverFactory<OtapPdata> = ReceiverFactory {
          receiver_config: &ReceiverConfig,
          _capabilities: &otel_arrow_dfe_engine::capability::registry::Capabilities| {
             let config = TopicReceiver::parse_config(&node_config.config)?;
-            let topic_set = pipeline.topic_set::<OtapPdata>().ok_or_else(|| {
-                ConfigError::InvalidUserConfig {
-                    error: "Topic set is not available in pipeline context".to_owned(),
-                }
-            })?;
+            let topic_set = pipeline
+                .topic_set::<OtapPdata>()
+                .ok_or_else(TopicReceiver::topic_set_unavailable)?;
             let topic_binding = topic_set.get_required(&config.topic).map_err(|_| {
-                ConfigError::InvalidUserConfig {
-                    error: format!(
-                        "Unknown topic `{}` for topic receiver (pipeline `{}`/`{}`)",
-                        config.topic,
-                        pipeline.pipeline_group_id(),
-                        pipeline.pipeline_id(),
-                    ),
-                }
+                TopicReceiver::unknown_topic(
+                    &config.topic,
+                    &pipeline.pipeline_group_id(),
+                    &pipeline.pipeline_id(),
+                )
             })?;
             let mode = match &config.subscription {
                 TopicSubscriptionConfig::Broadcast {} => SubscriptionMode::Broadcast,
@@ -163,7 +161,9 @@ pub static TOPIC_RECEIVER: ReceiverFactory<OtapPdata> = ReceiverFactory {
             ))
         },
     context_declarations: None,
-    wiring_contract: otel_arrow_dfe_engine::wiring_contract::WiringContract::UNRESTRICTED,
+    wiring_contract: WiringContract::UNRESTRICTED.with_pdata(PdataWiringContract::resolved_by(
+        TopicReceiver::resolve_pdata_contract,
+    )),
     validate_config: |config| TopicReceiver::parse_config(config).map(|_| ()),
 };
 
@@ -173,6 +173,47 @@ impl TopicReceiver {
         serde_json::from_value(config.clone()).map_err(|e| ConfigError::InvalidUserConfig {
             error: format!("Failed to parse topic receiver config: {e}"),
         })
+    }
+
+    fn topic_set_unavailable() -> ConfigError {
+        ConfigError::InvalidUserConfig {
+            error: "Topic set is not available in pipeline context".to_owned(),
+        }
+    }
+
+    fn unknown_topic(
+        topic: &TopicName,
+        pipeline_group_id: &PipelineGroupId,
+        pipeline_id: &PipelineId,
+    ) -> ConfigError {
+        ConfigError::InvalidUserConfig {
+            error: format!(
+                "Unknown topic `{topic}` for topic receiver (pipeline `{pipeline_group_id}`/`{pipeline_id}`)",
+            ),
+        }
+    }
+
+    /// Resolves the receiver's pdata contract during wiring validation: it
+    /// produces exactly the representation families its topic carries.
+    fn resolve_pdata_contract(
+        config: &Value,
+        wiring: &WiringContext,
+    ) -> Result<PdataWiringContract, ConfigError> {
+        let config = Self::parse_config(config)?;
+        if !wiring.has_topics() {
+            return Err(Self::topic_set_unavailable());
+        }
+        let representations = wiring.topic_representations(&config.topic).ok_or_else(|| {
+            Self::unknown_topic(
+                &config.topic,
+                wiring.pipeline_group_id(),
+                wiring.pipeline_id(),
+            )
+        })?;
+        Ok(PdataWiringContract::new(
+            PdataRepresentationSet::empty(),
+            PdataOutputContract::Produces(representations),
+        ))
     }
 
     fn decode_topic_message_id(calldata: &CallData) -> Option<u64> {
@@ -691,6 +732,7 @@ impl local::Receiver<OtapPdata> for TopicReceiver {
 #[cfg(test)]
 mod tests {
     use super::{TOPIC_RECEIVER, TOPIC_RECEIVER_URN, TopicReceiver, TopicSubscriptionConfig};
+    use otel_arrow_dfe_config::error::Error as ConfigError;
     use otel_arrow_dfe_config::node::NodeUserConfig;
     use otel_arrow_dfe_config::topic::TopicAckPropagationMode;
     use otel_arrow_dfe_engine::config::ReceiverConfig;
@@ -707,12 +749,41 @@ mod tests {
         PipelineTopicBinding, TopicBroadcastAckMode, TopicBroadcastOnLagPolicy, TopicBroker,
         TopicOptions, TopicSet, TrackedPublishOutcome,
     };
+    use otel_arrow_dfe_engine::wiring_contract::{PdataRepresentationSet, WiringContext};
     use otel_arrow_dfe_otap::pdata::OtapPdata;
     use otel_arrow_dfe_otap::testing::{create_test_pdata, next_ack};
     use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
     use serde_json::json;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    /// Scenario: Wiring validation resolves the topic receiver's pdata
+    /// contract for a topic that carries pluggable Arrow content and for an
+    /// undeclared topic.
+    /// Guarantees: The receiver produces exactly the topic's representation
+    /// families, and an undeclared topic fails with the configuration error
+    /// variant that node creation reports for it.
+    #[test]
+    fn resolves_pdata_contract_from_topic_representations() {
+        let contract = TOPIC_RECEIVER.wiring_contract.pdata;
+        let wiring = WiringContext::new("g".into(), "p".into()).with_topics([(
+            otel_arrow_dfe_config::TopicName::parse("bundles").expect("valid topic name"),
+            PdataRepresentationSet::PLUGGABLE_ARROW,
+        )]);
+
+        let resolved = contract
+            .resolve(&json!({"topic": "bundles"}), &wiring)
+            .expect("a declared topic resolves");
+        assert_eq!(
+            resolved.outputs_for(PdataRepresentationSet::empty()),
+            PdataRepresentationSet::PLUGGABLE_ARROW
+        );
+        assert!(resolved.accepted_inputs().is_empty());
+        assert!(matches!(
+            contract.resolve(&json!({"topic": "other"}), &wiring),
+            Err(ConfigError::InvalidUserConfig { .. })
+        ));
+    }
 
     #[test]
     fn parse_config_defaults_to_broadcast() {

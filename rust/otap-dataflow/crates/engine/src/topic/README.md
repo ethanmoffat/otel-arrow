@@ -65,6 +65,7 @@ topics:
   ingress:
     backend: in_memory
     impl_selection: auto
+    representations: standard
     policies:
       balanced:
         queue_capacity: 1024
@@ -89,6 +90,11 @@ Mapping from YAML to runtime behavior:
   `BroadcastOnly`, or `Mixed` from actual topic usage.
 - `impl_selection: force_mixed` disables that optimization and always
   selects `TopicOptions::Mixed`.
+- `representations` (`standard` by default, `pluggable_arrow`, or `all`)
+  sets the pdata representation families the topic carries. The controller
+  records it on each pipeline's `PipelineTopicBinding`, and startup wiring
+  validation uses it as the accepted input of `exporter:topic` and the output
+  of `receiver:topic`.
 - `balanced.queue_capacity` and `balanced.on_full` govern balanced
   consumer-group queues.
 - `broadcast.queue_capacity`, `broadcast.on_lag`, and `broadcast.ack_mode`

@@ -15,8 +15,11 @@ runtime configuration. It can bridge end-to-end ACK/NACK outcomes when the
 topic declaration enables ack propagation. A downstream NACK keeps its reason,
 permanence and cause when it is bridged back.
 
-The exporter accepts every pdata representation, including pluggable Arrow
-record sets without a semantic signal, and publishes them unchanged.
+The exporter accepts the pdata representations its topic declares with
+`representations` (`standard` by default), including pluggable Arrow record
+sets without a semantic signal, and publishes them unchanged. Startup fails
+when a node upstream of the exporter can produce a representation the topic
+does not carry.
 
 ## Getting Started
 
