@@ -37,6 +37,9 @@ Note that commits ported from the prototype fork (`mdrakiburrahman/otel-arrow`) 
 | Q7 | Quiver ingest benchmark budget matches engine configuration | none (benchmark fix) | 1a4623a8 | 2774dd35 | [#4816](https://github.com/open-telemetry/otel-arrow/pull/4816) | 30f0fc04 |
 | R5 | Multi-batch Arrow tables and representation metadata | Upstream-2 | none (new) | 93f66e6f | | |
 | R6 | Semantic signal sets for Arrow representations | Upstream-2 | none (new) | 2088da5e, 1f8a47e7, a45d7e74 | | |
+| R7 | Ack routing for any pdata representation | Upstream-13 | none (new) | 4c1875c4 | | |
+| R8 | Topics carry pdata without a semantic signal and declare the representations they carry | Upstream-13 | none (new) | 45e4b59e, 93bf1f95 | | |
+| R9 | Process instance and host identity for nodes | Upstream-13 | none (new) | c745a343 | | |
 
 Q4 stays on this branch until an upstream consumer exists.
 
