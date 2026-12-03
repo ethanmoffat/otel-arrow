@@ -49,16 +49,37 @@ static PROCESS_INSTANCE_ID: LazyLock<Cow<'static, str>> = LazyLock::new(|| {
     Cow::Owned(BASE32_NOPAD.encode(uuid.as_bytes()))
 });
 
+/// Environment variables that name the host, in order of preference.
+/// Windows always sets `COMPUTERNAME`.
+#[cfg(windows)]
+const HOST_ENV_VARS: &[&str] = &["HOSTNAME", "COMPUTERNAME"];
+#[cfg(not(windows))]
+const HOST_ENV_VARS: &[&str] = &["HOSTNAME"];
+
 fn detect_host_id() -> Option<String> {
-    if let Ok(host) = std::env::var("HOSTNAME")
-        && !host.is_empty()
-    {
-        return Some(host);
-    }
-    std::fs::read_to_string("/etc/hostname")
-        .ok()
-        .map(|host| host.trim().to_owned())
-        .filter(|host| !host.is_empty())
+    host_id_from(
+        HOST_ENV_VARS,
+        |name| std::env::var(name).ok(),
+        || std::fs::read_to_string("/etc/hostname").ok(),
+    )
+}
+
+/// Returns the first non-empty value of `env_vars`, or else the trimmed
+/// content of the hostname file.
+fn host_id_from(
+    env_vars: &[&str],
+    env: impl Fn(&str) -> Option<String>,
+    hostname_file: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    env_vars
+        .iter()
+        .filter_map(|name| env(name))
+        .find(|host| !host.is_empty())
+        .or_else(|| {
+            hostname_file()
+                .map(|host| host.trim().to_owned())
+                .filter(|host| !host.is_empty())
+        })
 }
 
 fn detect_container_id() -> Option<String> {
@@ -294,6 +315,20 @@ impl ControllerContext {
             .register_entity(EngineEntityAttributeSet)
     }
 
+    /// Returns this process's unique instance ID, a base32-encoded UUID v7
+    /// that DFE also reports as `service.instance.id`.
+    #[must_use]
+    pub fn process_instance_id(&self) -> &str {
+        &self.process_instance_id
+    }
+
+    /// Returns the detected host ID that DFE also reports as `host.id`, or
+    /// `None` when no host name could be detected.
+    #[must_use]
+    pub fn host_id(&self) -> Option<&str> {
+        Some(self.host_id.as_ref()).filter(|host| !host.is_empty())
+    }
+
     /// Returns auto-detected OpenTelemetry resource semantic-convention attributes.
     #[must_use]
     pub fn resource_attributes(&self) -> Vec<(String, String)> {
@@ -374,6 +409,20 @@ impl PipelineContext {
             compiled_context_bindings: Arc::new(CompiledContextBindings::empty()),
             codec_registry: None,
         }
+    }
+
+    /// Returns this process's unique instance ID, a base32-encoded UUID v7
+    /// that DFE also reports as `service.instance.id`.
+    #[must_use]
+    pub fn process_instance_id(&self) -> &str {
+        self.controller_context.process_instance_id()
+    }
+
+    /// Returns the detected host ID that DFE also reports as `host.id`, or
+    /// `None` when no host name could be detected.
+    #[must_use]
+    pub fn host_id(&self) -> Option<&str> {
+        self.controller_context.host_id()
     }
 
     /// Returns the pipeline group ID associated with this pipeline context.
@@ -1224,6 +1273,91 @@ mod tests {
             ctx.resource_attributes(),
             vec![("service.instance.id".to_string(), "proc-123".to_string())]
         );
+    }
+
+    /// Scenario: a node reads the process and host identity from its pipeline
+    /// context, with and without a detected host.
+    /// Guarantees: the pipeline context exposes the same process instance ID
+    /// and host ID the controller reports as `service.instance.id` and
+    /// `host.id`, and an undetected host is `None` rather than empty.
+    #[test]
+    fn pipeline_context_exposes_process_and_host_identity() {
+        for (host, expected) in [("machine-abc", Some("machine-abc")), ("", None)] {
+            let ctx = ControllerContext::new_with_identity(
+                TelemetryRegistryHandle::new(),
+                "proc-123",
+                host,
+                "",
+            )
+            .pipeline_context_with(
+                PipelineGroupId::from("g"),
+                PipelineId::from("p"),
+                0,
+                1,
+                0,
+            );
+            assert_eq!(ctx.process_instance_id(), "proc-123");
+            assert_eq!(ctx.host_id(), expected);
+        }
+    }
+
+    /// Scenario: the host name is resolved from environment variables in
+    /// order of preference and then from the hostname file, including a
+    /// Windows-like environment where only `COMPUTERNAME` is set.
+    /// Guarantees: the first non-empty variable wins, `COMPUTERNAME` names the
+    /// host when `HOSTNAME` is unset or empty, the hostname file is trimmed,
+    /// and blank values yield no host ID.
+    #[test]
+    fn host_id_prefers_env_vars_then_hostname_file() {
+        let windows_vars = &["HOSTNAME", "COMPUTERNAME"];
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            }
+        };
+        let no_file = || None;
+        assert_eq!(
+            host_id_from(windows_vars, env(&[("COMPUTERNAME", "WINHOST")]), no_file),
+            Some("WINHOST".to_owned())
+        );
+        assert_eq!(
+            host_id_from(
+                windows_vars,
+                env(&[("HOSTNAME", ""), ("COMPUTERNAME", "WINHOST")]),
+                no_file
+            ),
+            Some("WINHOST".to_owned())
+        );
+        assert_eq!(
+            host_id_from(
+                windows_vars,
+                env(&[("HOSTNAME", "shellhost"), ("COMPUTERNAME", "WINHOST")]),
+                no_file
+            ),
+            Some("shellhost".to_owned())
+        );
+        assert_eq!(
+            host_id_from(&["HOSTNAME"], env(&[]), || Some("filehost\n".to_owned())),
+            Some("filehost".to_owned())
+        );
+        assert_eq!(
+            host_id_from(&["HOSTNAME"], env(&[("HOSTNAME", "")]), || Some(
+                " \n".to_owned()
+            )),
+            None
+        );
+    }
+
+    /// Scenario: the engine runs on Windows, where neither `HOSTNAME` nor
+    /// `/etc/hostname` normally exists.
+    /// Guarantees: host detection still finds a non-empty host name, because
+    /// Windows always sets `COMPUTERNAME`.
+    #[cfg(windows)]
+    #[test]
+    fn windows_host_id_is_detected() {
+        assert!(detect_host_id().is_some_and(|host| !host.is_empty()));
     }
 
     /// Scenario: a pipeline context is created with an explicitly resolved NUMA node.
