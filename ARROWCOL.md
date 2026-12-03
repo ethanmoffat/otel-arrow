@@ -40,6 +40,7 @@ Note that commits ported from the prototype fork (`mdrakiburrahman/otel-arrow`) 
 | R7 | Ack routing for any pdata representation | Upstream-13 | none (new) | 4c1875c4 | | |
 | R8 | Topics carry pdata without a semantic signal and declare the representations they carry | Upstream-13 | none (new) | 45e4b59e, 93bf1f95 | | |
 | R9 | Process instance and host identity for nodes | Upstream-13 | none (new) | c745a343 | | |
+| L1 | TCP connection distribution across cores on Windows | Upstream-14 | none (new) | 9a2c3253, 0289f2e0, 16a938d9 | | |
 
 Q4 stays on this branch until an upstream consumer exists.
 
