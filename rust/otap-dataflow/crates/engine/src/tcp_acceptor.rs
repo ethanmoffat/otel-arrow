@@ -195,7 +195,7 @@ impl TcpAcceptorRegistry {
     pub fn acceptor(&self, addr: SocketAddr) -> io::Result<TcpAcceptor> {
         match self.inner.distribution {
             TcpDistribution::ReusePort => {
-                let listener = TcpListener::from_std(bind_listener(addr, true)?)?;
+                let listener = TcpListener::from_std(bind_listener(addr, PortSharing::PerCore)?)?;
                 Ok(TcpAcceptor {
                     kind: AcceptorKind::Listener(listener),
                 })
@@ -234,7 +234,7 @@ impl RegistryInner {
             return Ok(TcpAcceptor::member(group, self.queue_capacity));
         }
 
-        let listener = bind_listener(addr, false)?;
+        let listener = bind_listener(addr, PortSharing::Exclusive)?;
         let local_addr = listener.local_addr()?;
         let runtime = AcceptorRuntime::new()?;
         let listener = runtime.register(listener)?;
@@ -285,10 +285,19 @@ impl RegistryInner {
     }
 }
 
+/// Whether a listener shares its port with other listeners.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PortSharing {
+    /// One listener per core on the same address (`SO_REUSEPORT` on Unix).
+    PerCore,
+    /// The only listener on the address.
+    Exclusive,
+}
+
 /// Binds a nonblocking TCP listener with the engine's socket options.
 pub(crate) fn bind_listener(
     addr: SocketAddr,
-    reuse_port: bool,
+    sharing: PortSharing,
 ) -> io::Result<std::net::TcpListener> {
     let sock = socket2::Socket::new(
         socket2::Domain::for_address(addr),
@@ -297,15 +306,18 @@ pub(crate) fn bind_listener(
     )?;
     // Allows binding while a previous socket on this port is in TIME_WAIT, so
     // the server can restart without waiting for the OS to release the port.
-    sock.set_reuse_address(true)?;
+    // On Windows the option instead lets other sockets bind the same port and
+    // take its connections, so the exclusive listener does not set it there.
+    // socket2 does not expose SO_EXCLUSIVEADDRUSE, so it is not set either.
+    if !(cfg!(windows) && sharing == PortSharing::Exclusive) {
+        sock.set_reuse_address(true)?;
+    }
     // Lets every core bind and listen on the same address; the kernel spreads
     // incoming connections across them.
     #[cfg(unix)]
-    if reuse_port {
+    if sharing == PortSharing::PerCore {
         sock.set_reuse_port(true)?;
     }
-    #[cfg(not(unix))]
-    let _ = reuse_port;
     sock.set_nonblocking(true)?;
     sock.bind(&addr.into())?;
     sock.listen(LISTEN_BACKLOG)?;
@@ -1373,6 +1385,32 @@ mod tests {
         if let Some(thread) = acceptor_thread {
             join_within(thread, "acceptor thread");
         }
+    }
+
+    /// Scenario: On Windows, a shared acceptor holds an address while a second
+    /// engine instance (another registry) and a plain listener try to bind it.
+    /// Guarantees: Both binds fail with `AddrInUse`, so the acceptor's
+    /// listener is not shared: a second engine with the same configuration
+    /// fails at startup instead of silently taking some of the connections.
+    #[cfg(windows)]
+    #[test]
+    fn windows_acceptor_listener_is_not_shared() {
+        let registry = acceptor_registry(TcpBalancing::LeastActive);
+        let acceptor = registry.acceptor(loopback()).expect("acceptor binds");
+        let addr = acceptor.local_addr().expect("bound address");
+        let acceptor_thread = registry
+            .take_acceptor_thread(addr)
+            .expect("acceptor thread for the address");
+
+        let other_engine = acceptor_registry(TcpBalancing::LeastActive)
+            .acceptor(addr)
+            .expect_err("a second engine cannot bind the address");
+        assert_eq!(other_engine.kind(), io::ErrorKind::AddrInUse);
+        let plain = std::net::TcpListener::bind(addr).expect_err("a plain bind fails");
+        assert_eq!(plain.kind(), io::ErrorKind::AddrInUse);
+
+        drop(acceptor);
+        join_within(acceptor_thread, "acceptor thread");
     }
 
     /// Scenario: Two requests for port 0 on an acceptor registry.

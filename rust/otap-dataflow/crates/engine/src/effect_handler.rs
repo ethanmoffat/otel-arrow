@@ -15,7 +15,7 @@ use crate::error::Error;
 use crate::node::NodeId;
 use crate::node_local_scheduler::NodeLocalSchedulerHandle;
 use crate::runtime_services::PipelineRuntimeServices;
-use crate::tcp_acceptor::{TcpAcceptor, TcpAcceptorRegistry};
+use crate::tcp_acceptor::{PortSharing, TcpAcceptor, TcpAcceptorRegistry};
 use crate::{WakeupError, WakeupSetOutcome};
 use otel_arrow_dfe_channel::error::SendError;
 use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
@@ -184,7 +184,7 @@ impl<PData> EffectHandlerCore<PData> {
         addr: SocketAddr,
         receiver_id: NodeId,
     ) -> Result<TcpListener, Error> {
-        crate::tcp_acceptor::bind_listener(addr, true)
+        crate::tcp_acceptor::bind_listener(addr, PortSharing::PerCore)
             .and_then(TcpListener::from_std)
             .map_err(|error| Error::IoError {
                 node: receiver_id,
