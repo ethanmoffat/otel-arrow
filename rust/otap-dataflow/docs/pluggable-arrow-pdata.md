@@ -139,6 +139,38 @@ returns `CodecError::SingleSignalRequired` otherwise:
 Wiring validation already keeps pluggable Arrow content away from
 standard-only nodes, so for them this handling is a fail-closed backstop.
 
+## Waiting for outcomes in a receiver
+
+A receiver that holds a request open until its pdata is acknowledged routes
+each Ack and Nack back to the waiting request. The OTLP receiver keeps one
+subscription map per signal because it serves one service per signal. A
+receiver of any other representation, including one without a semantic signal,
+uses `AckRegistry::single` from `otel_arrow_dfe_otap::receiver::ack`. It routes
+every Ack and Nack by its call data and never reads a signal:
+
+```rust,ignore
+let slot = AckSlot::new(max_in_flight);
+let registry = AckRegistry::single(slot.clone(), EXAMPLE_REPRESENTATION)?;
+
+// For each request:
+let (calldata, waiter) = slot.subscribe().ok_or(TooManyRequests)?;
+effect_handler.subscribe_to(Interests::ACKS | Interests::NACKS, calldata, &mut pdata);
+effect_handler.send_message(pdata).await?;
+// Ok(Ok(())) for an Ack, Ok(Err(nack)) for a Nack.
+let outcome = waiter.await;
+
+// In the control loop:
+NodeControlMsg::Ack(ack) => _ = route_ack_response(&registry, ack),
+NodeControlMsg::Nack(nack) => _ = route_nack_response(&registry, nack),
+```
+
+Dropping an `AckWaiter`, for example when the transport drops the request,
+frees its slot, and a late Ack or Nack for it is reported as
+`RouteResponse::Expired`. On shutdown, or when a `DrainIngress` deadline
+passes, `registry.force_shutdown(reason)` fails every outstanding waiter with a
+Nack whose payload is an empty record set of the registry's representation
+with no semantic signal.
+
 ## Registration and conversion
 
 `otel-arrow-dfe-pdata-codec` provides `register_pdata_arrow_codec!`.

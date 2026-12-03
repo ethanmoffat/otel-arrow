@@ -34,7 +34,8 @@ optional contrib processors) live in `crates/contrib-nodes`.
 HTTP and gRPC are sibling transports, each owning its settings and wire
 implementations. Neither transport depends on the other's server.
 OTLP helpers that do not depend on transport live under `otlp`; receiver
-acknowledgement state shared across OTLP transports lives under `receiver::ack`.
+acknowledgement state shared across OTLP transports lives under `receiver::ack`,
+along with the single-map registry for receivers of any pdata representation.
 OTAP stream subscriptions live alongside their server in `grpc::otap::ack`.
 Typed protobuf services used by fixtures live in `grpc::otlp::typed`.
 
