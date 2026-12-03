@@ -63,7 +63,9 @@ thread-per-core approach:
 - bounded channels and explicit backpressure instead of unbounded buffering
 - `?Send`-friendly traits so local, `!Send` implementations can avoid
   synchronization when possible
-- listener setup that can rely on `SO_REUSEPORT` where the platform supports it
+- listener setup that can rely on `SO_REUSEPORT` where the platform supports it,
+  and a shared acceptor that hands connections to cores where it does not
+  (Windows)
 
 This split matters operationally. The controller decides where and when
 pipelines run; the engine decides how a single pipeline runtime behaves once it

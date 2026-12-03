@@ -27,6 +27,7 @@ use crate::readiness::{ReadinessProbe, ReadinessSignaller};
 use crate::runtime_services::PipelineRuntimeServices;
 use crate::shared::message::{SharedReceiver, SharedSender};
 use crate::shared::receiver as shared;
+use crate::tcp_acceptor::TcpAcceptorRegistry;
 use crate::terminal_state::{TerminalMetricsDeadline, TerminalState};
 use otel_arrow_dfe_channel::error::SendError;
 use otel_arrow_dfe_channel::mpsc;
@@ -131,6 +132,8 @@ pub enum ReceiverWrapper<PData> {
         node_bindings: Option<Arc<NodeBindings>>,
         /// Optional startup-readiness gate for runtime initialization.
         readiness: Option<ReceiverStartupReadiness>,
+        /// The controller's TCP acceptor registry, handed to the effect handler.
+        tcp_acceptors: Option<TcpAcceptorRegistry>,
     },
     /// A receiver with a `Send` implementation.
     Shared {
@@ -162,6 +165,8 @@ pub enum ReceiverWrapper<PData> {
         node_bindings: Option<Arc<NodeBindings>>,
         /// Optional startup-readiness gate for runtime initialization.
         readiness: Option<ReceiverStartupReadiness>,
+        /// The controller's TCP acceptor registry, handed to the effect handler.
+        tcp_acceptors: Option<TcpAcceptorRegistry>,
     },
 }
 
@@ -206,6 +211,7 @@ impl<PData> ReceiverWrapper<PData> {
             context_materialization_plan: None,
             node_bindings: None,
             readiness: None,
+            tcp_acceptors: None,
         }
     }
 
@@ -236,6 +242,7 @@ impl<PData> ReceiverWrapper<PData> {
             context_materialization_plan: None,
             node_bindings: None,
             readiness: None,
+            tcp_acceptors: None,
         }
     }
 
@@ -285,6 +292,7 @@ impl<PData> ReceiverWrapper<PData> {
                 context_materialization_plan,
                 node_bindings,
                 readiness,
+                tcp_acceptors,
                 ..
             } => ReceiverWrapper::Local {
                 node_id,
@@ -300,6 +308,7 @@ impl<PData> ReceiverWrapper<PData> {
                 context_materialization_plan,
                 node_bindings,
                 readiness,
+                tcp_acceptors,
             },
             ReceiverWrapper::Shared {
                 node_id,
@@ -314,6 +323,7 @@ impl<PData> ReceiverWrapper<PData> {
                 context_materialization_plan,
                 node_bindings,
                 readiness,
+                tcp_acceptors,
                 ..
             } => ReceiverWrapper::Shared {
                 node_id,
@@ -329,6 +339,7 @@ impl<PData> ReceiverWrapper<PData> {
                 context_materialization_plan,
                 node_bindings,
                 readiness,
+                tcp_acceptors,
             },
         }
     }
@@ -361,6 +372,7 @@ impl<PData> ReceiverWrapper<PData> {
                 context_materialization_plan,
                 node_bindings,
                 readiness,
+                tcp_acceptors,
                 ..
             } => {
                 let (control_sender, control_receiver) =
@@ -388,6 +400,7 @@ impl<PData> ReceiverWrapper<PData> {
                     context_materialization_plan,
                     node_bindings,
                     readiness,
+                    tcp_acceptors,
                 }
             }
             ReceiverWrapper::Shared {
@@ -404,6 +417,7 @@ impl<PData> ReceiverWrapper<PData> {
                 context_materialization_plan,
                 node_bindings,
                 readiness,
+                tcp_acceptors,
                 ..
             } => {
                 let (control_sender, control_receiver) =
@@ -431,6 +445,7 @@ impl<PData> ReceiverWrapper<PData> {
                     context_materialization_plan,
                     node_bindings,
                     readiness,
+                    tcp_acceptors,
                 }
             }
         }
@@ -478,6 +493,7 @@ impl<PData> ReceiverWrapper<PData> {
                     context_materialization_plan,
                     node_bindings,
                     readiness,
+                    tcp_acceptors,
                     ..
                 },
                 metrics_reporter,
@@ -509,6 +525,9 @@ impl<PData> ReceiverWrapper<PData> {
                     effect_handler.set_node_bindings(bindings);
                 }
                 effect_handler.set_readiness_signaller(readiness.map(|state| state.signaller));
+                if let Some(registry) = tcp_acceptors {
+                    effect_handler.core.set_tcp_acceptor_registry(registry);
+                }
                 effect_handler
                     .core
                     .set_pipeline_completion_msg_sender(pipeline_completion_msg_tx);
@@ -526,6 +545,7 @@ impl<PData> ReceiverWrapper<PData> {
                     context_materialization_plan,
                     node_bindings,
                     readiness,
+                    tcp_acceptors,
                     ..
                 },
                 metrics_reporter,
@@ -556,6 +576,9 @@ impl<PData> ReceiverWrapper<PData> {
                     effect_handler.set_node_bindings(bindings);
                 }
                 effect_handler.set_readiness_signaller(readiness.map(|state| state.signaller));
+                if let Some(registry) = tcp_acceptors {
+                    effect_handler.core.set_tcp_acceptor_registry(registry);
+                }
                 effect_handler
                     .core
                     .set_pipeline_completion_msg_sender(pipeline_completion_msg_tx);
@@ -692,6 +715,27 @@ impl<PData> ReceiverWrapper<PData> {
         }
     }
 
+    /// Returns the wrapper with the controller's TCP acceptor registry, which the receiver's effect
+    /// handler uses to share listen addresses with the other cores.
+    pub(crate) fn with_tcp_acceptor_registry(mut self, registry: TcpAcceptorRegistry) -> Self {
+        match &mut self {
+            Self::Local { tcp_acceptors, .. } | Self::Shared { tcp_acceptors, .. } => {
+                *tcp_acceptors = Some(registry);
+            }
+        }
+        self
+    }
+
+    /// Returns the TCP acceptor registry handed to the effect handler at start.
+    #[cfg(test)]
+    pub(crate) const fn tcp_acceptor_registry(&self) -> Option<&TcpAcceptorRegistry> {
+        match self {
+            Self::Local { tcp_acceptors, .. } | Self::Shared { tcp_acceptors, .. } => {
+                tcp_acceptors.as_ref()
+            }
+        }
+    }
+
     /// Returns the wrapper with the compiler-owned bindings for this receiver.
     pub(crate) fn with_node_bindings(mut self, bindings: Option<Arc<NodeBindings>>) -> Self {
         match &mut self {
@@ -750,6 +794,7 @@ mod tests {
     };
     use crate::receiver::Error;
     use crate::shared::receiver as shared;
+    use crate::tcp_acceptor::{TcpAcceptorRegistry, TcpBalancing, TcpDistribution};
     use crate::terminal_state::TerminalState;
     use crate::testing::receiver::{NotSendValidateContext, TestContext, TestRuntime};
     use crate::testing::{CtrlMsgCounters, TestMsg, test_node};
@@ -1032,6 +1077,30 @@ mod tests {
     }
 
     fn run_context_materialization_wiring_test(receiver_urn: &str, expected: &'static str) {
+        let controller = ControllerContext::new(TelemetryRegistryHandle::new());
+        let receiver = create_wiring_receiver(receiver_urn, &controller);
+
+        TestRuntime::new()
+            .set_receiver(receiver)
+            .run_test(|ctx| async move {
+                ctx.send_shutdown(Instant::now() + Duration::from_secs(1), "test complete")
+                    .await
+                    .expect("shutdown is delivered");
+            })
+            .run_validation(|mut ctx| async move {
+                assert_eq!(
+                    ctx.recv().await.expect("receiver emits one message"),
+                    TestMsg(expected.to_owned())
+                );
+            });
+    }
+
+    /// Creates a wiring test receiver through the pipeline factory, in a pipeline context of
+    /// `controller`.
+    fn create_wiring_receiver(
+        receiver_urn: &str,
+        controller: &ControllerContext,
+    ) -> ReceiverWrapper<TestMsg> {
         let factory = PipelineFactory::new(
             &WIRING_RECEIVER_FACTORIES,
             &[],
@@ -1088,7 +1157,6 @@ connections:
                 role: ResolvedPipelineRole::Regular,
             }],
         };
-        let controller = ControllerContext::new(TelemetryRegistryHandle::new());
         let mut pipeline_ctx =
             controller.pipeline_context_with("default".into(), "main".into(), 0, 1, 0);
         let bindings = factory
@@ -1101,7 +1169,7 @@ connections:
             NodeKind::Receiver,
             HashMap::new(),
         );
-        let receiver = factory
+        factory
             .create_receiver(
                 &pipeline_ctx,
                 test_node("receiver"),
@@ -1110,21 +1178,72 @@ connections:
                 10,
                 &Capabilities::empty(),
             )
-            .expect("factory creates receiver");
+            .expect("factory creates receiver")
+    }
 
-        TestRuntime::new()
+    /// Scenario: The pipeline factory creates a receiver for a controller that has its own TCP
+    /// acceptor registry.
+    /// Guarantees: The receiver carries the controller's registry, so its cores share listen
+    /// addresses with every other pipeline the controller runs.
+    #[test]
+    fn factory_receiver_carries_controller_tcp_acceptor_registry() {
+        let controller = ControllerContext::new(TelemetryRegistryHandle::new())
+            .with_tcp_acceptor_registry(TcpAcceptorRegistry::with_strategy(
+                TcpDistribution::Acceptor,
+                TcpBalancing::RoundRobin,
+            ));
+        let receiver = create_wiring_receiver(LOCAL_WIRING_RECEIVER_URN, &controller);
+        assert!(receiver.tcp_acceptor_registry().is_some_and(|registry| {
+            registry.shares_state_with(controller.tcp_acceptor_registry())
+        }));
+    }
+
+    /// Reports the TCP acceptor registry its effect handler received, then waits for shutdown.
+    struct AcceptorRegistryProbe {
+        report: oneshot::Sender<Option<TcpAcceptorRegistry>>,
+    }
+
+    #[async_trait(?Send)]
+    impl local::Receiver<TestMsg> for AcceptorRegistryProbe {
+        async fn start(
+            self: Box<Self>,
+            mut ctrl_msg_recv: local::ControlChannel<TestMsg>,
+            effect_handler: local::EffectHandler<TestMsg>,
+        ) -> Result<TerminalState, Error> {
+            let _ = self
+                .report
+                .send(effect_handler.core.tcp_acceptor_registry().cloned());
+            while !ctrl_msg_recv.recv().await?.is_shutdown() {}
+            Ok(TerminalState::default())
+        }
+    }
+
+    /// Scenario: A receiver wrapper that carries a TCP acceptor registry is started.
+    /// Guarantees: The receiver's effect handler uses that registry for `tcp_acceptor`.
+    #[test]
+    fn started_receiver_uses_wrapper_tcp_acceptor_registry() {
+        let test_runtime = TestRuntime::new();
+        let registry =
+            TcpAcceptorRegistry::with_strategy(TcpDistribution::Acceptor, TcpBalancing::RoundRobin);
+        let (report_tx, report_rx) = oneshot::channel();
+        let receiver = ReceiverWrapper::local(
+            AcceptorRegistryProbe { report: report_tx },
+            test_node("probe"),
+            Arc::new(NodeUserConfig::new_receiver_config("probe")),
+            test_runtime.config(),
+        )
+        .with_tcp_acceptor_registry(registry.clone());
+
+        test_runtime
             .set_receiver(receiver)
-            .run_test(|ctx| async move {
+            .run_test(move |ctx| async move {
+                let handed = report_rx.await.expect("probe reports its registry");
+                assert!(handed.is_some_and(|handed| handed.shares_state_with(&registry)));
                 ctx.send_shutdown(Instant::now() + Duration::from_secs(1), "test complete")
                     .await
                     .expect("shutdown is delivered");
             })
-            .run_validation(|mut ctx| async move {
-                assert_eq!(
-                    ctx.recv().await.expect("receiver emits one message"),
-                    TestMsg(expected.to_owned())
-                );
-            });
+            .run_validation(|_ctx| async {});
     }
 
     /// A test receiver that counts message events.

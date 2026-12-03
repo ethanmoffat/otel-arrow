@@ -15,6 +15,7 @@ use crate::error::Error;
 use crate::node::NodeId;
 use crate::node_local_scheduler::NodeLocalSchedulerHandle;
 use crate::runtime_services::PipelineRuntimeServices;
+use crate::tcp_acceptor::{TcpAcceptor, TcpAcceptorRegistry};
 use crate::{WakeupError, WakeupSetOutcome};
 use otel_arrow_dfe_channel::error::SendError;
 use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
@@ -68,6 +69,9 @@ pub(crate) struct EffectHandlerCore<PData> {
     pub(crate) local_scheduler: Option<NodeLocalSchedulerHandle<PData>>,
     /// Services owned by the containing pipeline runtime.
     pub(crate) runtime_services: PipelineRuntimeServices,
+    /// The controller's TCP acceptors; `None` outside a controller, in which
+    /// case each acceptor stands alone.
+    tcp_acceptors: Option<TcpAcceptorRegistry>,
 }
 
 impl<PData> EffectHandlerCore<PData> {
@@ -87,6 +91,7 @@ impl<PData> EffectHandlerCore<PData> {
             node_interests: Interests::empty(),
             local_scheduler: None,
             runtime_services,
+            tcp_acceptors: None,
         }
     }
 
@@ -163,8 +168,11 @@ impl<PData> EffectHandlerCore<PData> {
     }
 
     /// Creates a non-blocking TCP listener on the given address with socket options defined by the
-    /// pipeline engine implementation. It's important for receiver implementer to create TCP
-    /// listeners via this method to ensure the scalability and the serviceability of the pipeline.
+    /// pipeline engine implementation (`SO_REUSEADDR`, plus `SO_REUSEPORT` on Unix).
+    ///
+    /// On Windows the per-core listeners this creates all bind, but the OS does not spread
+    /// connections across them, so one core usually gets every connection. Receivers should use
+    /// [`tcp_acceptor`](Self::tcp_acceptor) instead.
     ///
     /// # Errors
     ///
@@ -176,41 +184,45 @@ impl<PData> EffectHandlerCore<PData> {
         addr: SocketAddr,
         receiver_id: NodeId,
     ) -> Result<TcpListener, Error> {
-        // Helper closure to convert errors.
-        let into_engine_error = |error: std::io::Error| Error::IoError {
-            node: receiver_id.clone(),
-            error,
+        crate::tcp_acceptor::bind_listener(addr, true)
+            .and_then(TcpListener::from_std)
+            .map_err(|error| Error::IoError {
+                node: receiver_id,
+                error,
+            })
+    }
+
+    /// Creates a TCP acceptor for this core on the given address, distributing connections across
+    /// every core that asks for the same address the way the platform requires (see
+    /// [`TcpDistribution`](crate::tcp_acceptor::TcpDistribution)).
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`Error::IoError`] if the listener cannot be bound or the acceptor cannot start.
+    pub(crate) fn tcp_acceptor(
+        &self,
+        addr: SocketAddr,
+        receiver_id: NodeId,
+    ) -> Result<TcpAcceptor, Error> {
+        let acceptor = match &self.tcp_acceptors {
+            Some(registry) => registry.acceptor(addr),
+            None => TcpAcceptorRegistry::new().acceptor(addr),
         };
+        acceptor.map_err(|error| Error::IoError {
+            node: receiver_id,
+            error,
+        })
+    }
 
-        // Create a SO_REUSEADDR + SO_REUSEPORT listener.
-        let sock = socket2::Socket::new(
-            match addr {
-                SocketAddr::V4(_) => socket2::Domain::IPV4,
-                SocketAddr::V6(_) => socket2::Domain::IPV6,
-            },
-            socket2::Type::STREAM,
-            None,
-        )
-        .map_err(into_engine_error)?;
+    /// Sets the registry that shares TCP acceptors with the other cores.
+    pub(crate) fn set_tcp_acceptor_registry(&mut self, registry: TcpAcceptorRegistry) {
+        self.tcp_acceptors = Some(registry);
+    }
 
-        // Allows multiple sockets to bind to an address/port combination even if a socket in the
-        // TIME_WAIT state currently occupies that combination.
-        // Goal: Restarting the server quickly without waiting for the OS to release a port.
-        sock.set_reuse_address(true).map_err(into_engine_error)?;
-        // Explicitly allows multiple sockets to simultaneously bind and listen to the exact same
-        // IP and port. Incoming connections or packets are distributed between the sockets
-        // (load balancing).
-        // Goal: Load balancing incoming connections.
-        // TODO: Investigate adding set_reuse_port support for Windows.
-        #[cfg(unix)]
-        {
-            sock.set_reuse_port(true).map_err(into_engine_error)?;
-        }
-        sock.set_nonblocking(true).map_err(into_engine_error)?;
-        sock.bind(&addr.into()).map_err(into_engine_error)?;
-        sock.listen(8192).map_err(into_engine_error)?;
-
-        TcpListener::from_std(sock.into()).map_err(into_engine_error)
+    /// Returns the registry set by [`set_tcp_acceptor_registry`](Self::set_tcp_acceptor_registry).
+    #[cfg(test)]
+    pub(crate) const fn tcp_acceptor_registry(&self) -> Option<&TcpAcceptorRegistry> {
+        self.tcp_acceptors.as_ref()
     }
 
     /// Creates a non-blocking UDP socket on the given address with socket options defined by the

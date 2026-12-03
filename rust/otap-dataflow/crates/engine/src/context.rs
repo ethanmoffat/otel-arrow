@@ -17,6 +17,7 @@ use crate::listener_group::ListenerGroupSnapshot;
 use crate::memory_limiter::MemoryPressureState;
 use crate::node::NodeId as EngineNodeId;
 use crate::pdata_context::{CompiledContextBindings, NodeBindings};
+use crate::tcp_acceptor::TcpAcceptorRegistry;
 use crate::wiring_contract::{PdataRepresentationSet, WiringContext};
 use data_encoding::BASE32_NOPAD;
 use otel_arrow_dfe_config::node::NodeKind;
@@ -119,6 +120,8 @@ pub struct ControllerContext {
     container_id: Cow<'static, str>,
     memory_pressure_state: MemoryPressureState,
     state_directory: Option<crate::state_dir::StateDirectory>,
+    /// TCP acceptors shared by every pipeline this controller runs.
+    tcp_acceptors: TcpAcceptorRegistry,
 }
 
 /// Parameters required to create a pipeline context.
@@ -211,6 +214,7 @@ impl ControllerContext {
             container_id: CONTAINER_ID.clone(),
             memory_pressure_state: MemoryPressureState::default(),
             state_directory: None,
+            tcp_acceptors: TcpAcceptorRegistry::new(),
         }
     }
 
@@ -233,6 +237,7 @@ impl ControllerContext {
             container_id: container_id.into(),
             memory_pressure_state: MemoryPressureState::default(),
             state_directory: None,
+            tcp_acceptors: TcpAcceptorRegistry::new(),
         }
     }
 
@@ -361,6 +366,20 @@ impl ControllerContext {
     #[must_use]
     pub fn memory_pressure_state(&self) -> MemoryPressureState {
         self.memory_pressure_state.clone()
+    }
+
+    /// Replaces the TCP acceptor registry, for example to choose a distribution other than the
+    /// platform's. Call it before contexts are distributed.
+    #[must_use]
+    pub fn with_tcp_acceptor_registry(mut self, registry: TcpAcceptorRegistry) -> Self {
+        self.tcp_acceptors = registry;
+        self
+    }
+
+    /// Returns the TCP acceptor registry shared by every pipeline this controller runs.
+    #[must_use]
+    pub const fn tcp_acceptor_registry(&self) -> &TcpAcceptorRegistry {
+        &self.tcp_acceptors
     }
 }
 
@@ -495,6 +514,12 @@ impl PipelineContext {
     #[must_use]
     pub fn memory_pressure_state(&self) -> MemoryPressureState {
         self.controller_context.memory_pressure_state()
+    }
+
+    /// Returns the TCP acceptor registry shared by every pipeline the controller runs.
+    #[must_use]
+    pub const fn tcp_acceptor_registry(&self) -> &TcpAcceptorRegistry {
+        self.controller_context.tcp_acceptor_registry()
     }
 
     /// Returns the node's construction-time ingress admission binder.

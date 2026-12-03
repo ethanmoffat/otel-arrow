@@ -49,6 +49,7 @@ use crate::receiver::ReceiverContextMaterialization;
 #[cfg(any(test, feature = "test-utils"))]
 use crate::receiver::legacy_bindings_mut;
 use crate::runtime_services::{CodecEffectHandler, PipelineRuntimeServices};
+use crate::tcp_acceptor::TcpAcceptor;
 use crate::terminal_state::{TerminalMetricsDeadline, TerminalState};
 use async_trait::async_trait;
 use otel_arrow_dfe_channel::error::RecvError;
@@ -406,14 +407,34 @@ impl<PData> EffectHandler<PData> {
     }
 
     /// Creates a non-blocking TCP listener on the given address with socket options defined by the
-    /// pipeline engine implementation. It's important for receiver implementer to create TCP
-    /// listeners via this method to ensure the scalability and the serviceability of the pipeline.
+    /// pipeline engine implementation.
+    ///
+    /// Each core gets its own listener, which relies on `SO_REUSEPORT` to spread connections
+    /// across cores. This does not distribute connections on Windows, where one core usually
+    /// receives all of them. Prefer [`tcp_acceptor`](Self::tcp_acceptor), which distributes
+    /// connections on every platform.
     ///
     /// # Errors
     ///
     /// Returns an [`Error::IoError`] if any step in the process fails.
     pub fn tcp_listener(&self, addr: SocketAddr) -> Result<TcpListener, Error> {
         self.core.tcp_listener(addr, self.receiver_id())
+    }
+
+    /// Creates this core's TCP acceptor for the given address. Receivers should create their TCP
+    /// listening endpoint through this method so that connections are spread across every core
+    /// that serves the address.
+    ///
+    /// On Linux and other Unix platforms each core binds its own listener with `SO_REUSEPORT`, as
+    /// [`tcp_listener`](Self::tcp_listener) does. On Windows the first core binds the address and
+    /// an engine-owned acceptor hands each new connection to one of the cores that asked for it.
+    /// See [`TcpAcceptor`] for how to accept connections.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`Error::IoError`] if the listener cannot be bound or the acceptor cannot start.
+    pub fn tcp_acceptor(&self, addr: SocketAddr) -> Result<TcpAcceptor, Error> {
+        self.core.tcp_acceptor(addr, self.receiver_id())
     }
 
     /// Creates a non-blocking UDP socket on the given address with socket options defined by the

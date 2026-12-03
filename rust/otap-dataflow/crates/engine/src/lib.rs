@@ -103,6 +103,7 @@ pub(crate) mod runtime;
 pub mod runtime_pipeline;
 pub mod shared;
 pub mod state_dir;
+pub mod tcp_acceptor;
 pub mod terminal_state;
 pub mod testing;
 pub mod topic;
@@ -2167,7 +2168,8 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
         )
         .map_err(|e| Error::ConfigError(Box::new(e)))?
         .with_context_materialization(send_materialization_plan, self.context_materializer)
-        .with_node_bindings(pipeline_ctx.node_bindings());
+        .with_node_bindings(pipeline_ctx.node_bindings())
+        .with_tcp_acceptor_registry(pipeline_ctx.tcp_acceptor_registry().clone());
         pipeline_ctx
             .admission()
             .validate_factory_consumption(normalized.as_str())

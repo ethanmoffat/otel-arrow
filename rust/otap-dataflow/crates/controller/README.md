@@ -61,8 +61,15 @@ At the ingress level, the engine already supports OS-level load balancing via
 connections or traffic to be distributed across multiple receiver threads
 efficiently and with minimal overhead.
 
-This form of load balancing is intentionally limited to the receiver stage and
-relies on operating system support.
+Windows has no equivalent for TCP: every core can bind the same port, but the
+OS does not spread connections across those listeners. There, receivers that
+create their listening endpoint with `tcp_acceptor` share one listener per
+address. A dedicated acceptor thread hands each new connection to the core
+with the fewest open connections, and the core serves it on its own runtime.
+The strategy is chosen per platform in
+`otel_arrow_dfe_engine::tcp_acceptor::TcpDistribution`.
+
+This form of load balancing is intentionally limited to the receiver stage.
 
 ## Future Evolutions
 
