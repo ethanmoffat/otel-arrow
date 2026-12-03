@@ -4183,11 +4183,11 @@ mod tests {
         assert!(redelivered_after_restart(temp_dir.path()).is_empty());
     }
 
-    /// Scenario: With `forward_after_ingest: true` and zero retry backoff,
+    /// Scenario: With `forward_after_ingest: true` and a 1ms retry backoff,
     /// downstream transiently NACKs a bundle sent during ingest. The retry
-    /// wakeup fires while the segment is still open, a timer tick then
-    /// finalizes the segment, and the rescheduled retry wakeup fires after
-    /// its deadline.
+    /// wakeup fires once due while the segment is still open, a timer tick
+    /// then finalizes the segment, and the rescheduled retry wakeup fires
+    /// after its deadline.
     /// Guarantees: The retry is kept (rescheduled) while the segment is not
     /// visible, the timer tick does not bypass the retry backoff, the bundle
     /// is redelivered exactly once by the retry, and after its ACK nothing is
@@ -4206,8 +4206,8 @@ mod tests {
             serde_json::json!({
                 "forward_after_ingest": true,
                 "max_segment_open_duration": "1h",
-                "initial_retry_interval": "0s",
-                "max_retry_interval": "0s",
+                "initial_retry_interval": "1ms",
+                "max_retry_interval": "1ms",
             }),
         );
 
@@ -4226,6 +4226,9 @@ mod tests {
                     .await
                     .expect("nack");
 
+                let retry_at = ctx.next_local_control_deadline().expect("retry scheduled");
+                ctx.sleep(retry_at.saturating_duration_since(Instant::now()))
+                    .await;
                 assert!(ctx.fire_wakeup().await.expect("retry wakeup"));
                 assert!(
                     ctx.drain_pdata().await.is_empty(),
@@ -4750,8 +4753,9 @@ mod tests {
     /// during ingest and downstream ACKs the first while its segment is open.
     /// Finalizing the segment then fails because the segment directory was
     /// replaced by a regular file. Afterwards downstream ACKs the second
-    /// bundle and transiently NACKs the third with zero backoff, the
-    /// directory is restored, and the processor is shut down and reopened.
+    /// bundle and transiently NACKs the third with a 1ms backoff, the retry
+    /// wakeup fires once due, the directory is restored, and the processor
+    /// is shut down and reopened.
     /// Guarantees: No bookkeeping is left behind for the failed segment: the
     /// recorded ACK is dropped, the later ACK and NACK are absorbed, the
     /// retry is dropped instead of being rescheduled forever (no wakeup stays
@@ -4772,8 +4776,8 @@ mod tests {
             serde_json::json!({
                 "forward_after_ingest": true,
                 "max_segment_open_duration": "1h",
-                "initial_retry_interval": "0s",
-                "max_retry_interval": "0s",
+                "initial_retry_interval": "1ms",
+                "max_retry_interval": "1ms",
             }),
         );
 
@@ -4807,6 +4811,9 @@ mod tests {
                 ctx.process(Message::Control(NodeControlMsg::Nack(nack)))
                     .await
                     .expect("nack");
+                let retry_at = ctx.next_local_control_deadline().expect("retry scheduled");
+                ctx.sleep(retry_at.saturating_duration_since(Instant::now()))
+                    .await;
                 assert!(ctx.fire_wakeup().await.expect("retry wakeup"));
                 assert!(ctx.drain_pdata().await.is_empty());
                 assert!(

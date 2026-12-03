@@ -60,11 +60,11 @@ config:
   # - drop_oldest: Remove oldest segments (controlled data loss)
   size_cap_policy: backpressure
 
-  # Interval for polling for available bundles (default: 100ms)
+  # Interval for polling for available bundles (default: 100ms, must be > 0)
   poll_interval: 100ms
 
-  # Maximum time a segment stays open before finalization (default: 1s)
-  # Lower values reduce latency but increase I/O overhead.
+  # Maximum time a segment stays open before finalization (default: 1s,
+  # must be > 0). Lower values reduce latency but increase I/O overhead.
   max_segment_open_duration: 1s
 
   # Maximum time between WAL fsyncs (default: 25ms)
@@ -104,16 +104,16 @@ config:
   # - convert_to_arrow: Convert to Arrow format, enables querying but higher CPU
   otlp_handling: pass_through
 
-  # Initial retry delay after first NACK (default: 1s)
+  # Initial retry delay after first NACK (default: 1s, must be > 0)
   initial_retry_interval: 1s
 
-  # Maximum retry delay cap (default: 30s)
+  # Maximum retry delay cap (default: 30s, must be >= initial_retry_interval)
   max_retry_interval: 30s
 
-  # Backoff multiplier (default: 2.0)
+  # Backoff multiplier (default: 2.0, range: 1.0 to 10.0)
   retry_multiplier: 2.0
 
-  # Maximum bundles in-flight to downstream (default: 1000)
+  # Maximum bundles in-flight to downstream (default: 1000, range: 1 to 1000000)
   max_in_flight: 1000
 
   # Send each bundle downstream right after the WAL append instead of
@@ -143,6 +143,9 @@ config:
     # replace (default: 90s). 0s fails right away. See "Storage ownership".
     handoff_timeout: 90s
 ```
+
+Unknown fields and out-of-range values fail validation, so the pipeline does
+not start with them.
 
 ## Architecture
 

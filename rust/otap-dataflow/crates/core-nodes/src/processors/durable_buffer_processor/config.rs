@@ -71,6 +71,19 @@ const fn default_max_in_flight() -> usize {
     1000
 }
 
+/// Smallest accepted retry backoff multiplier; lower values would shrink the
+/// delay between consecutive retries.
+const MIN_RETRY_MULTIPLIER: f64 = 1.0;
+
+/// Largest accepted retry backoff multiplier.
+const MAX_RETRY_MULTIPLIER: f64 = 10.0;
+
+/// Smallest accepted `max_in_flight`; zero would never send downstream.
+const MIN_MAX_IN_FLIGHT: usize = 1;
+
+/// Largest accepted `max_in_flight`.
+const MAX_MAX_IN_FLIGHT: usize = 1_000_000;
+
 /// Default minimum time between ownership heartbeats, matching Quiver's
 /// default.
 fn default_ownership_heartbeat_interval() -> Duration {
@@ -218,6 +231,7 @@ impl From<SizeCapPolicy> for RetentionPolicy {
 
 /// Configuration for the durable buffer.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DurableBufferConfig {
     /// Directory path for persistent storage.
     pub path: PathBuf,
@@ -379,8 +393,39 @@ impl DurableBufferConfig {
     }
 
     /// Checks settings that parse successfully but can still be rejected,
-    /// such as a Zstandard level outside the supported range.
+    /// such as a zero poll interval, an unbounded retry multiplier, or a
+    /// Zstandard level outside the supported range.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        for (field, interval) in [
+            ("poll_interval", self.poll_interval),
+            ("max_segment_open_duration", self.max_segment_open_duration),
+            ("initial_retry_interval", self.initial_retry_interval),
+        ] {
+            if interval.is_zero() {
+                return Err(ConfigError::InvalidUserConfig {
+                    error: format!("{field} must be greater than zero"),
+                });
+            }
+        }
+        if self.max_retry_interval < self.initial_retry_interval {
+            return Err(ConfigError::InvalidUserConfig {
+                error: "max_retry_interval must be at least initial_retry_interval".to_owned(),
+            });
+        }
+        if !(MIN_RETRY_MULTIPLIER..=MAX_RETRY_MULTIPLIER).contains(&self.retry_multiplier) {
+            return Err(ConfigError::InvalidUserConfig {
+                error: format!(
+                    "retry_multiplier must be finite and between {MIN_RETRY_MULTIPLIER:?} and {MAX_RETRY_MULTIPLIER:?}"
+                ),
+            });
+        }
+        if !(MIN_MAX_IN_FLIGHT..=MAX_MAX_IN_FLIGHT).contains(&self.max_in_flight) {
+            return Err(ConfigError::InvalidUserConfig {
+                error: format!(
+                    "max_in_flight must be between {MIN_MAX_IN_FLIGHT} and {MAX_MAX_IN_FLIGHT}"
+                ),
+            });
+        }
         for (field, compression) in [
             ("wal_compression", &self.wal_compression),
             ("segment_compression", &self.segment_compression),
@@ -632,6 +677,80 @@ mod tests {
         let config: DurableBufferConfig = serde_json::from_str(json).unwrap();
         let err = config.validate().unwrap_err().to_string();
         assert!(err.contains("segment_compression"), "{err}");
+    }
+
+    /// Scenario: A runtime control is out of bounds: a zero `poll_interval`,
+    /// `max_segment_open_duration`, or `initial_retry_interval`; a
+    /// `max_retry_interval` below `initial_retry_interval`; a
+    /// `retry_multiplier` below 1.0, above 10.0, infinite, or NaN; or a
+    /// `max_in_flight` of 0 or above 1000000. The inclusive bounds are also
+    /// set.
+    /// Guarantees: Each out-of-bounds value fails validation with
+    /// `InvalidUserConfig` naming the offending field, so the processor is
+    /// never built with it. The inclusive bounds (multiplier 1.0 and 10.0,
+    /// `max_in_flight` 1 and 1000000, equal retry intervals) validate.
+    #[test]
+    fn runtime_controls_reject_invalid_bounds() {
+        let base: DurableBufferConfig = serde_json::from_str(r#"{"path": "/tmp/test"}"#).unwrap();
+        let cases: [(&str, fn(&mut DurableBufferConfig)); 10] = [
+            ("poll_interval", |c| c.poll_interval = Duration::ZERO),
+            ("max_segment_open_duration", |c| {
+                c.max_segment_open_duration = Duration::ZERO
+            }),
+            ("initial_retry_interval", |c| {
+                c.initial_retry_interval = Duration::ZERO
+            }),
+            ("max_retry_interval", |c| {
+                c.max_retry_interval = c.initial_retry_interval / 2
+            }),
+            ("retry_multiplier", |c| c.retry_multiplier = 0.5),
+            ("retry_multiplier", |c| c.retry_multiplier = 10.5),
+            ("retry_multiplier", |c| c.retry_multiplier = f64::INFINITY),
+            ("retry_multiplier", |c| c.retry_multiplier = f64::NAN),
+            ("max_in_flight", |c| c.max_in_flight = 0),
+            ("max_in_flight", |c| c.max_in_flight = 1_000_001),
+        ];
+        for (field, set_invalid) in cases {
+            let mut config = base.clone();
+            set_invalid(&mut config);
+            match config.validate() {
+                Err(ConfigError::InvalidUserConfig { error }) => {
+                    assert!(error.starts_with(field), "{field}: {error}");
+                }
+                other => panic!("{field}: expected InvalidUserConfig, got {other:?}"),
+            }
+        }
+
+        let mut config = base;
+        config.initial_retry_interval = config.max_retry_interval;
+        for (retry_multiplier, max_in_flight) in [(1.0, 1), (10.0, 1_000_000)] {
+            config.retry_multiplier = retry_multiplier;
+            config.max_in_flight = max_in_flight;
+            config.validate().expect("inclusive bounds are valid");
+        }
+    }
+
+    /// Scenario: A durable buffer config sets a field the processor does not
+    /// support: a Quiver-only setting and a misspelled `max_in_flight`.
+    /// Guarantees: Typed config deserialization, which the factory's static
+    /// validation uses, fails with `InvalidUserConfig` reporting the unknown
+    /// field instead of silently ignoring it.
+    #[test]
+    fn unknown_durable_buffer_fields_are_rejected() {
+        for field in ["segment_target_size_bytes", "max_inflight"] {
+            let config = serde_json::json!({"path": "/tmp/test", field: 1});
+            match otel_arrow_dfe_config::validation::deserialize_typed_config::<DurableBufferConfig>(
+                &config,
+            ) {
+                Err(ConfigError::InvalidUserConfig { error }) => {
+                    assert!(
+                        error.contains(&format!("unknown field `{field}`")),
+                        "{error}"
+                    );
+                }
+                other => panic!("{field}: expected InvalidUserConfig, got {other:?}"),
+            }
+        }
     }
 
     #[test]

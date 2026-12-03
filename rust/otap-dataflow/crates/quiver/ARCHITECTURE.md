@@ -1665,20 +1665,13 @@ nodes:
     config:
       # Platform-appropriate persistent storage location
       path: /var/lib/otap/buffer
-      # Durability mode: "wal" (default) or "segment_only"
-      # Use "segment_only" for ~3x throughput when data loss is acceptable
-      durability: wal
-      segment:
-        target_size: 32MB
-      wal:
-        max_size: 128MB
-        flush_interval: 25ms
-      retention:
-        # Optional: delete segments older than this (omit for no time limit)
-        # max_age: 72h
-        size_cap: 500GB
-        # or backpressure
-        size_cap_policy: drop_oldest
+      # Maximum time between WAL fsyncs
+      wal_flush_interval: 25ms
+      # Optional: delete segments older than this (omit for no time limit)
+      # max_age: 72h
+      retention_size_cap: 500GB
+      # or backpressure
+      size_cap_policy: drop_oldest
 
   otap_exporter:
     type: "urn:otel:exporter:otap"
