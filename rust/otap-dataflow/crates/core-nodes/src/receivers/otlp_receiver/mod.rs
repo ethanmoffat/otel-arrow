@@ -554,8 +554,8 @@ impl shared::Receiver<OtapPdata> for OTLPReceiver {
         let grpc_task: Option<GrpcServerTask> = if let Some(grpc_config) =
             &self.config.protocols.grpc
         {
-            let listener = effect_handler.tcp_listener(grpc_config.listening_addr)?;
-            let incoming = grpc_config.build_tcp_incoming(listener);
+            let acceptor = effect_handler.tcp_acceptor(grpc_config.listening_addr)?;
+            let incoming = grpc_config.build_acceptor_incoming(acceptor);
 
             // gRPC enforces its own per-protocol concurrency limit.
             // When HTTP is also enabled, apply an additional global cap so the combined

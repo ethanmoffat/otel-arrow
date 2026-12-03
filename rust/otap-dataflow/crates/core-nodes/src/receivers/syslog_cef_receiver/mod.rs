@@ -785,7 +785,7 @@ impl local::Receiver<OtapPdata> for SyslogCefReceiver {
                     listening_addr = tcp_config.listening_addr.to_string()
                 );
 
-                let listener = effect_handler.tcp_listener(tcp_config.listening_addr)?;
+                let mut acceptor = effect_handler.tcp_acceptor(tcp_config.listening_addr)?;
 
                 // Build TLS acceptor if TLS is configured
                 let maybe_tls_acceptor = build_tls_acceptor(tcp_config.tls.as_ref())
@@ -832,6 +832,9 @@ impl local::Receiver<OtapPdata> for SyslogCefReceiver {
                                     // for TCP we still wait for already accepted connection tasks
                                     // to flush their per-connection buffers before reporting
                                     // ReceiverDrained to the runtime.
+                                    // Dropping the acceptor first hands connections not yet
+                                    // accepted here to other cores, or closes them.
+                                    drop(acceptor);
                                     shutdown_flag.set(true); // Signal all connection tasks to flush and exit
 
                                     // Wait for active tasks to finish flushing.
@@ -882,7 +885,7 @@ impl local::Receiver<OtapPdata> for SyslogCefReceiver {
                         }
 
                         // Process incoming TCP connections.
-                        accept_result = listener.accept() => {
+                        accept_result = acceptor.accept() => {
                             match accept_result {
                                 Ok((socket, peer_addr)) => {
                                     if self.admission_state.should_shed_ingress() {

@@ -580,8 +580,8 @@ impl shared::Receiver<OtapPdata> for OTAPReceiver {
         );
 
         // create listener on addr provided from config
-        let listener = effect_handler.tcp_listener(self.config.grpc.listening_addr)?;
-        let incoming = self.config.grpc.build_tcp_incoming(listener);
+        let acceptor = effect_handler.tcp_acceptor(self.config.grpc.listening_addr)?;
+        let incoming = self.config.grpc.build_acceptor_incoming(acceptor);
 
         let stream_tasks = OtapStreamTaskManager::new();
         let settings = Settings {

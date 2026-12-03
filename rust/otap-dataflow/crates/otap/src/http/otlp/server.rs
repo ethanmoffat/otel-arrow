@@ -820,8 +820,8 @@ pub async fn serve(
     authorizer: Option<Arc<dyn BearerTokenAuthorizer>>,
     shutdown: CancellationToken,
 ) -> std::io::Result<()> {
-    let listener = effect_handler
-        .tcp_listener(settings.listening_addr)
+    let mut acceptor = effect_handler
+        .tcp_acceptor(settings.listening_addr)
         .map_err(|e| std::io::Error::other(e.to_string()))?;
 
     debug_assert!(
@@ -843,29 +843,26 @@ pub async fn serve(
             _ = shutdown.cancelled() => {
                 break;
             }
-            accept_result = listener.accept() => {
+            accept_result = acceptor.accept() => {
                 let (stream, peer_addr) = accept_result?;
 
                 // Apply socket options. If this fails for a single connection, log and skip
                 // that connection rather than terminating the entire server.
-                let stream = match socket_options::apply_socket_options(
-                    stream,
+                if let Err(e) = socket_options::set_socket_options(
+                    stream.get_ref(),
                     settings.tcp_nodelay,
                     settings.tcp_keepalive,
                     settings.tcp_keepalive_interval,
                     settings.tcp_keepalive_retries,
                 ) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        otel_arrow_dfe_telemetry::otel_warn!(
-                            "otlp_http_receiver.socket_options_failed",
-                            peer = peer_addr.to_string(),
-                            error = e.to_string(),
-                            message = "Failed to apply socket options to connection, skipping"
-                        );
-                        continue; // Skip this connection, continue accepting others
-                    }
-                };
+                    otel_arrow_dfe_telemetry::otel_warn!(
+                        "otlp_http_receiver.socket_options_failed",
+                        peer = peer_addr.to_string(),
+                        error = e.to_string(),
+                        message = "Failed to apply socket options to connection, skipping"
+                    );
+                    continue; // Skip this connection, continue accepting others
+                }
 
                 let handler = HttpHandler {
                     effect_handler: effect_handler.clone(),
@@ -934,6 +931,8 @@ pub async fn serve(
         }
     }
 
+    // Stop taking connections before waiting for in-flight requests.
+    drop(acceptor);
     let _ = tracker.close();
 
     // Bound shutdown latency to the configured request timeout (or the default) so shutdown

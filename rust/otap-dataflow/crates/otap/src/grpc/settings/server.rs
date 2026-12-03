@@ -4,8 +4,10 @@
 //! Shared configuration for gRPC-based receivers.
 
 use crate::compression::{self, CompressionMethod};
+use crate::grpc::server::AcceptorIncoming;
 use otel_arrow_dfe_config::byte_units;
 use otel_arrow_dfe_config::tls::TlsServerConfig;
+use otel_arrow_dfe_engine::tcp_acceptor::TcpAcceptor;
 use serde::Deserialize;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -205,6 +207,9 @@ impl GrpcServerSettings {
     }
 
     /// Builds the Tonic TCP Incoming.
+    ///
+    /// Prefer [`build_acceptor_incoming`](Self::build_acceptor_incoming) with a receiver effect
+    /// handler's `tcp_acceptor`, which spreads connections across cores on every platform.
     #[must_use]
     pub fn build_tcp_incoming(&self, tcp_listener: TcpListener) -> TcpIncoming {
         TcpIncoming::from(tcp_listener)
@@ -212,6 +217,19 @@ impl GrpcServerSettings {
             .with_keepalive(self.tcp_keepalive)
             .with_keepalive_interval(self.tcp_keepalive_interval)
             .with_keepalive_retries(self.tcp_keepalive_retries)
+    }
+
+    /// Builds the incoming connection stream for Tonic from a receiver's [`TcpAcceptor`], with
+    /// the same TCP options as [`build_tcp_incoming`](Self::build_tcp_incoming).
+    #[must_use]
+    pub fn build_acceptor_incoming(&self, acceptor: TcpAcceptor) -> AcceptorIncoming {
+        AcceptorIncoming::new(
+            acceptor,
+            Some(self.tcp_nodelay),
+            self.tcp_keepalive,
+            self.tcp_keepalive_interval,
+            self.tcp_keepalive_retries,
+        )
     }
 
     /// Returns the compression encodings to use for both requests and responses.
@@ -383,6 +401,51 @@ mod tests {
             addr.port(),
             0,
             "default listening_addr must use an ephemeral port (0), got {addr}"
+        );
+    }
+
+    /// Scenario: A client connects to an acceptor that hands connections to cores (the Windows
+    /// distribution, used here on every platform), read through the gRPC incoming stream built
+    /// from default server settings.
+    /// Guarantees: The connection reaches tonic with the client's address in its
+    /// `TcpConnectInfo`, with `TCP_NODELAY` and TCP keepalive applied as `TcpIncoming` would.
+    #[tokio::test]
+    async fn acceptor_incoming_applies_tcp_options_and_connect_info() {
+        use futures::StreamExt;
+        use otel_arrow_dfe_engine::tcp_acceptor::{
+            TcpAcceptorRegistry, TcpBalancing, TcpDistribution,
+        };
+        use tonic::transport::server::Connected;
+
+        let settings = GrpcServerSettings::default();
+        let registry = TcpAcceptorRegistry::with_strategy(
+            TcpDistribution::Acceptor,
+            TcpBalancing::LeastActive,
+        );
+        let acceptor = registry
+            .acceptor(settings.listening_addr)
+            .expect("acceptor binds");
+        let addr = acceptor.local_addr().expect("bound address");
+        let mut incoming = settings.build_acceptor_incoming(acceptor);
+
+        let client = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("client connects");
+        let connection = incoming
+            .next()
+            .await
+            .expect("incoming stays open")
+            .expect("connection is accepted");
+
+        let info = connection.connect_info();
+        assert_eq!(info.remote_addr(), client.local_addr().ok());
+        assert_eq!(info.local_addr(), Some(addr));
+        let stream = connection.into_inner();
+        assert!(stream.get_ref().nodelay().expect("read TCP_NODELAY"));
+        assert!(
+            socket2::SockRef::from(stream.get_ref())
+                .keepalive()
+                .expect("read SO_KEEPALIVE")
         );
     }
 }

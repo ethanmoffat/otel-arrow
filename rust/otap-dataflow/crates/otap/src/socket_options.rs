@@ -3,15 +3,14 @@
 
 //! TCP socket option helpers shared across servers/clients.
 
-use socket2::{Socket, TcpKeepalive};
+use socket2::{SockRef, TcpKeepalive};
 use std::io;
 use std::time::Duration;
 use tokio::net::TcpStream;
 
 /// Applies TCP socket options (nodelay, keepalive) to a tokio [`TcpStream`].
 ///
-/// This helper performs the necessary conversions (tokio -> std -> socket2 -> std -> tokio)
-/// to configure socket options that tokio does not expose directly (keepalive interval/retries).
+/// See [`set_socket_options`].
 pub(crate) fn apply_socket_options(
     stream: TcpStream,
     tcp_nodelay: bool,
@@ -19,10 +18,29 @@ pub(crate) fn apply_socket_options(
     tcp_keepalive_interval: Option<Duration>,
     tcp_keepalive_retries: Option<u32>,
 ) -> io::Result<TcpStream> {
-    stream.set_nodelay(tcp_nodelay)?;
+    set_socket_options(
+        &stream,
+        tcp_nodelay,
+        tcp_keepalive,
+        tcp_keepalive_interval,
+        tcp_keepalive_retries,
+    )?;
+    Ok(stream)
+}
 
-    let std_stream = stream.into_std()?;
-    let socket: Socket = std_stream.into();
+/// Sets TCP socket options (nodelay, keepalive) on a tokio [`TcpStream`].
+///
+/// Keepalive is configured through `socket2`, since tokio does not expose the keepalive
+/// interval or retries. The keepalive interval and retries only apply when a keepalive time is
+/// set.
+pub(crate) fn set_socket_options(
+    stream: &TcpStream,
+    tcp_nodelay: bool,
+    tcp_keepalive: Option<Duration>,
+    tcp_keepalive_interval: Option<Duration>,
+    tcp_keepalive_retries: Option<u32>,
+) -> io::Result<()> {
+    stream.set_nodelay(tcp_nodelay)?;
 
     if let Some(keepalive_time) = tcp_keepalive {
         let mut keepalive = TcpKeepalive::new().with_time(keepalive_time);
@@ -45,10 +63,8 @@ pub(crate) fn apply_socket_options(
             );
         }
 
-        socket.set_tcp_keepalive(&keepalive)?;
+        SockRef::from(stream).set_tcp_keepalive(&keepalive)?;
     }
 
-    let std_stream: std::net::TcpStream = socket.into();
-    std_stream.set_nonblocking(true)?;
-    TcpStream::from_std(std_stream)
+    Ok(())
 }
