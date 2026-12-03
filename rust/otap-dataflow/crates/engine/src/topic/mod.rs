@@ -29,7 +29,7 @@ pub use subscription::{Delivery, RecvDelivery, Subscription};
 pub use topic_set::TopicSet;
 pub use types::{
     AckFromResult, BroadcastSubscriberId, Envelope, PublishOutcome, RecvItem, RoutingKey,
-    SubscriberOptions, SubscriptionMode, TopicOptions, TopicPublishOutcomeConfig,
+    SubscriberOptions, SubscriptionMode, TopicNack, TopicOptions, TopicPublishOutcomeConfig,
     TrackedPublishOutcome, TrackedPublishPermit, TrackedPublishReceipt, TrackedPublishTracker,
     TrackedTryPublishOutcome,
 };

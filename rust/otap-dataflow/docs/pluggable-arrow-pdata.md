@@ -233,14 +233,23 @@ Arrow data can reach a standard-only processor or exporter, pipeline
 construction fails with `Error::IncompatiblePdataWiring`.
 
 The fan-out, retry, and signal-type router processors declare pass-through
-behavior, and the noop exporter accepts all representations. Other existing
-processors and exporters remain standard-only until they implement an explicit
-Arrow capability. The batch processor has no batching plan for pluggable Arrow
-record sets and permanently NACKs them if one reaches it.
+behavior, and the noop and topic exporters accept all representations. Other
+existing processors and exporters remain standard-only until they implement an
+explicit Arrow capability. The batch processor has no batching plan for
+pluggable Arrow record sets and permanently NACKs them if one reaches it.
 
 Fan-out and retry forward a record set with an empty signal set unchanged. The
 signal-type router cannot route it, so it sends a permanent NACK with
 `NackCause::Refused` instead of picking a port.
+
+Balanced, keyed balanced, and broadcast topics publish and deliver a record set
+with an empty signal set like any other pdata, and bridge its Ack or Nack back
+with the Nack's permanence and cause. The topic receiver still declares
+standard output, because a node type's wiring contract does not depend on its
+configuration and declaring pluggable Arrow output would reject existing
+topic receiver pipelines that feed standard-only processors. A node that
+follows a topic receiver carrying pluggable Arrow content must therefore accept
+every representation family, as the noop exporter does.
 
 The following is a topology example only. The component URNs do not exist yet:
 

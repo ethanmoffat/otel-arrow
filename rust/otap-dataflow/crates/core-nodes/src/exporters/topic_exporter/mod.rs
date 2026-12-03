@@ -14,11 +14,11 @@ use async_trait::async_trait;
 use futures::stream::{FuturesUnordered, StreamExt};
 use linkme::distributed_slice;
 use metrics::{TopicExporterMetrics, TopicRejectionReason, TopicTrackedResult};
+use otel_arrow_dfe_config::TopicName;
 use otel_arrow_dfe_config::context::ContextEntryName;
 use otel_arrow_dfe_config::error::Error as ConfigError;
 use otel_arrow_dfe_config::node::NodeUserConfig;
 use otel_arrow_dfe_config::topic::{TopicAckPropagationMode, TopicQueueOnFullPolicy};
-use otel_arrow_dfe_config::{SignalType, TopicName};
 use otel_arrow_dfe_engine::config::ExporterConfig;
 use otel_arrow_dfe_engine::context::PipelineContext;
 use otel_arrow_dfe_engine::control::{AckMsg, NackMsg, NodeControlMsg};
@@ -95,7 +95,7 @@ pub struct TopicExporter {
 /// `queue_on_full: block`.
 struct BlockedPublish {
     data: OtapPdata,
-    attempt: ExporterAttempt,
+    attempt: Option<ExporterAttempt>,
     future: Pin<Box<dyn Future<Output = Result<BlockedPublishCompletion, Error>>>>,
 }
 
@@ -163,7 +163,8 @@ pub static TOPIC_EXPORTER: ExporterFactory<OtapPdata> = ExporterFactory {
     context_declarations: Some(ContextDeclarationProvider::from_typed_config::<
         TopicExporterConfig,
     >()),
-    wiring_contract: otel_arrow_dfe_engine::wiring_contract::WiringContract::UNRESTRICTED,
+    wiring_contract: otel_arrow_dfe_engine::wiring_contract::WiringContract::UNRESTRICTED
+        .with_pdata(otel_arrow_dfe_engine::wiring_contract::PdataWiringContract::ACCEPT_ALL),
     validate_config: |config| TopicExporter::parse_config(config).map(|_| ()),
 };
 
@@ -263,7 +264,6 @@ impl TopicExporter {
         if let Some(blocked_publish) = blocked_publish {
             let _ = Self::record_attempt_result::<()>(
                 metrics,
-                blocked_publish.attempt.signal(),
                 blocked_publish.attempt,
                 Err(TopicAttemptError::Rejected(TopicRejectionReason::Shutdown)),
             )
@@ -293,7 +293,7 @@ impl TopicExporter {
     /// path has already reported backpressure.
     fn start_blocked_publish(
         data: OtapPdata,
-        attempt: ExporterAttempt,
+        attempt: Option<ExporterAttempt>,
         tracked_publisher: Option<&otel_arrow_dfe_engine::topic::TrackedTopicPublisher<OtapPdata>>,
         routing_key: Option<RoutingKey>,
         topic: &TopicHandle<OtapPdata>,
@@ -321,22 +321,30 @@ impl TopicExporter {
         }
     }
 
+    /// Starts the per-signal attempt for one message. Attempts are counted
+    /// per signal, so pdata without exactly one semantic signal has none and
+    /// is published without attempt metrics.
     fn start_attempt(
         metrics: &TopicExporterMetrics,
-        signal: SignalType,
         data: &mut OtapPdata,
-    ) -> ExporterAttempt {
+    ) -> Option<ExporterAttempt> {
+        let signal = data.single_signal()?;
         let mut attempt = metrics.boundary.attempt(signal);
         attempt.set_item_count_with(|| data.num_items() as u64);
-        attempt
+        Some(attempt)
     }
 
+    /// Records the attempt's outcome, if the message has an attempt, and
+    /// returns `result` unchanged.
     fn record_attempt_result<T>(
         metrics: &mut TopicExporterMetrics,
-        signal: SignalType,
-        attempt: ExporterAttempt,
+        attempt: Option<ExporterAttempt>,
         result: Result<T, TopicAttemptError>,
     ) -> Result<T, TopicAttemptError> {
+        let Some(attempt) = attempt else {
+            return result;
+        };
+        let signal = attempt.signal();
         let classified = match result {
             Ok(value) => Ok(value),
             Err(error @ TopicAttemptError::Runtime(_)) => Err(attempt.failed(error)),
@@ -366,7 +374,7 @@ impl TopicExporter {
     ) -> Result<(), Error> {
         let result = match &outcome {
             TrackedPublishOutcome::Ack => TopicTrackedResult::Ack,
-            TrackedPublishOutcome::Nack { .. } => TopicTrackedResult::Nack,
+            TrackedPublishOutcome::Nack(_) => TopicTrackedResult::Nack,
             TrackedPublishOutcome::TimedOut => TopicTrackedResult::Timeout,
             TrackedPublishOutcome::TopicClosed => TopicTrackedResult::TopicClosed,
         };
@@ -379,10 +387,8 @@ impl TopicExporter {
             TrackedPublishOutcome::Ack => {
                 effect_handler.notify_ack(AckMsg::new(data)).await?;
             }
-            TrackedPublishOutcome::Nack { reason } => {
-                effect_handler
-                    .notify_nack(NackMsg::new(reason.as_ref(), data))
-                    .await?;
+            TrackedPublishOutcome::Nack(nack) => {
+                effect_handler.notify_nack(nack.into_nack_msg(data)).await?;
             }
             TrackedPublishOutcome::TimedOut => {
                 effect_handler
@@ -420,16 +426,7 @@ impl TopicExporter {
         // consumer until the message reaches a terminal outcome.
         let should_track_end_to_end = ack_propagation_mode == TopicAckPropagationMode::Auto
             && (routing_key.is_some() || data.has_ack_or_nack_interests());
-        let signal = match data.require_single_signal() {
-            Ok(signal) => signal,
-            Err(error) => {
-                effect_handler
-                    .notify_nack(NackMsg::new_permanent(error.to_string(), data))
-                    .await?;
-                return Ok(None);
-            }
-        };
-        let attempt = Self::start_attempt(metrics, signal, &mut data);
+        let attempt = Self::start_attempt(metrics, &mut data);
 
         match queue_on_full {
             TopicQueueOnFullPolicy::Block => {
@@ -443,14 +440,13 @@ impl TopicExporter {
                         Err(error) => Err(Self::expect_runtime_error(
                             Self::record_attempt_result::<()>(
                                 metrics,
-                                signal,
                                 attempt,
                                 Err(TopicAttemptError::Runtime(error)),
                             ),
                         )),
                         Ok(TrackedTryPublishOutcome::Published(receipt)) => {
                             let receipt =
-                                Self::record_attempt_result(metrics, signal, attempt, Ok(receipt))
+                                Self::record_attempt_result(metrics, attempt, Ok(receipt))
                                     .expect("successful publish cannot fail");
                             Self::record_tracked_publish(
                                 receipt,
@@ -476,13 +472,12 @@ impl TopicExporter {
                         Err(error) => Err(Self::expect_runtime_error(
                             Self::record_attempt_result::<()>(
                                 metrics,
-                                signal,
                                 attempt,
                                 Err(TopicAttemptError::Runtime(error)),
                             ),
                         )),
                         Ok(PublishOutcome::Published) => {
-                            Self::record_attempt_result(metrics, signal, attempt, Ok(()))
+                            Self::record_attempt_result(metrics, attempt, Ok(()))
                                 .expect("successful publish cannot fail");
                             effect_handler.notify_ack(AckMsg::new(data)).await?;
                             Ok(None)
@@ -503,7 +498,6 @@ impl TopicExporter {
                             return Err(Self::expect_runtime_error(
                                 Self::record_attempt_result::<()>(
                                     metrics,
-                                    signal,
                                     attempt,
                                     Err(TopicAttemptError::Runtime(error)),
                                 ),
@@ -511,7 +505,7 @@ impl TopicExporter {
                         }
                         Ok(TrackedTryPublishOutcome::Published(receipt)) => {
                             let receipt =
-                                Self::record_attempt_result(metrics, signal, attempt, Ok(receipt))
+                                Self::record_attempt_result(metrics, attempt, Ok(receipt))
                                     .expect("successful publish cannot fail");
                             Self::record_tracked_publish(
                                 receipt,
@@ -523,7 +517,6 @@ impl TopicExporter {
                         Ok(TrackedTryPublishOutcome::DroppedOnFull) => {
                             let _ = Self::record_attempt_result::<()>(
                                 metrics,
-                                signal,
                                 attempt,
                                 Err(TopicAttemptError::Rejected(TopicRejectionReason::QueueFull)),
                             )
@@ -542,7 +535,6 @@ impl TopicExporter {
                         Ok(TrackedTryPublishOutcome::MaxInFlightReached) => {
                             let _ = Self::record_attempt_result::<()>(
                                 metrics,
-                                signal,
                                 attempt,
                                 Err(TopicAttemptError::Rejected(
                                     TopicRejectionReason::OutcomeCapacity,
@@ -570,21 +562,19 @@ impl TopicExporter {
                             return Err(Self::expect_runtime_error(
                                 Self::record_attempt_result::<()>(
                                     metrics,
-                                    signal,
                                     attempt,
                                     Err(TopicAttemptError::Runtime(error)),
                                 ),
                             ));
                         }
                         Ok(PublishOutcome::Published) => {
-                            Self::record_attempt_result(metrics, signal, attempt, Ok(()))
+                            Self::record_attempt_result(metrics, attempt, Ok(()))
                                 .expect("successful publish cannot fail");
                             effect_handler.notify_ack(AckMsg::new(data)).await?;
                         }
                         Ok(PublishOutcome::DroppedOnFull) => {
                             let _ = Self::record_attempt_result::<()>(
                                 metrics,
-                                signal,
                                 attempt,
                                 Err(TopicAttemptError::Rejected(TopicRejectionReason::QueueFull)),
                             )
@@ -689,20 +679,15 @@ impl Exporter<OtapPdata> for TopicExporter {
                                 // publish is already blocked inside the topic runtime, any
                                 // additional pdata surfaced this way must be rejected promptly
                                 // rather than treated as unreachable.
-                                // Attempts are counted per signal; pdata without
-                                // exactly one signal is refused without one.
-                                if let Some(signal) = data.single_signal() {
-                                    let attempt = Self::start_attempt(&metrics, signal, &mut data);
-                                    let _ = Self::record_attempt_result::<()>(
-                                        &mut metrics,
-                                        signal,
-                                        attempt,
-                                        Err(TopicAttemptError::Rejected(
-                                            TopicRejectionReason::Shutdown,
-                                        )),
-                                    )
-                                    .expect_err("shutdown publish must be refused");
-                                }
+                                let attempt = Self::start_attempt(&metrics, &mut data);
+                                let _ = Self::record_attempt_result::<()>(
+                                    &mut metrics,
+                                    attempt,
+                                    Err(TopicAttemptError::Rejected(
+                                        TopicRejectionReason::Shutdown,
+                                    )),
+                                )
+                                .expect_err("shutdown publish must be refused");
                                 effect_handler
                                     .notify_nack(NackMsg::new(
                                         "topic exporter shutdown before topic admission",
@@ -714,10 +699,8 @@ impl Exporter<OtapPdata> for TopicExporter {
 
                         result = blocked.future.as_mut() => {
                             let blocked = blocked_publish.take().expect("blocked publish should exist");
-                            let signal = blocked.attempt.signal();
                             let completion = match Self::record_attempt_result(
                                 &mut metrics,
-                                signal,
                                 blocked.attempt,
                                 result.map_err(TopicAttemptError::Runtime),
                             ) {
@@ -813,10 +796,12 @@ impl Exporter<OtapPdata> for TopicExporter {
 #[cfg(test)]
 mod tests {
     use super::{TOPIC_EXPORTER, TOPIC_EXPORTER_URN, TopicExporter};
+    use otel_arrow_dfe_config::SignalSet;
     use otel_arrow_dfe_config::node::NodeUserConfig;
     use otel_arrow_dfe_config::topic::{TopicAckPropagationMode, TopicQueueOnFullPolicy};
     use otel_arrow_dfe_engine::Interests;
     use otel_arrow_dfe_engine::config::ExporterConfig;
+    use otel_arrow_dfe_engine::control::NackCause;
     use otel_arrow_dfe_engine::control::{
         Controllable, NodeControlMsg, PipelineCompletionMsg, pipeline_completion_msg_channel,
         runtime_ctrl_msg_channel,
@@ -828,10 +813,14 @@ mod tests {
     use otel_arrow_dfe_engine::testing::{create_not_send_channel, setup_test_runtime, test_node};
     use otel_arrow_dfe_engine::topic::{
         PipelineTopicBinding, SubscriberOptions, SubscriptionMode, TopicBroadcastAckMode,
-        TopicBroadcastOnLagPolicy, TopicBroker, TopicOptions, TopicSet,
+        TopicBroadcastOnLagPolicy, TopicBroker, TopicNack, TopicOptions, TopicSet,
     };
     use otel_arrow_dfe_otap::pdata::OtapPdata;
     use otel_arrow_dfe_otap::testing::{TestCallData, create_test_pdata, next_ack, next_nack};
+    use otel_arrow_dfe_pdata::{
+        PdataArrowRecordSet, PdataRepresentation, PdataRepresentationId, RepresentationVersion,
+    };
+    use otel_arrow_dfe_pdata_codec::OtapPayload;
     use otel_arrow_dfe_telemetry::metrics::MetricSetSnapshot;
     use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
     use serde_json::json;
@@ -1136,6 +1125,166 @@ mod tests {
                     &[("result", "ack")],
                 ),
                 1
+            );
+        });
+    }
+
+    /// Scenario: An upstream node subscribed to Acks and Nacks sends a
+    /// pluggable Arrow record set without a semantic signal to a tracked topic
+    /// publish, and the topic subscriber nacks it permanently with a cause.
+    /// Guarantees: The record set is published instead of refused, the Nack
+    /// reaches the upstream subscriber with its reason, permanence and cause,
+    /// and no per-signal attempt or tracked-outcome metric counts it.
+    #[test]
+    fn publishes_signalless_pdata_and_bridges_nack_details_upstream() {
+        let rt = setup_test_runtime();
+        rt.block_on(async move {
+            let broker = TopicBroker::<OtapPdata>::new();
+            let topic_name = otel_arrow_dfe_config::TopicName::parse("ingress")
+                .expect("topic name should parse");
+            let base_handle = broker
+                .create_in_memory_topic(
+                    topic_name.clone(),
+                    TopicOptions::BalancedOnly { capacity: 16 },
+                )
+                .expect("topic should be created");
+            let topic_set = TopicSet::new("exporter-set");
+            _ = topic_set.insert(
+                topic_name,
+                PipelineTopicBinding::from(base_handle.clone())
+                    .with_default_ack_propagation_mode(TopicAckPropagationMode::Auto),
+            );
+            let mut exporter_ctx = create_test_pipeline_context();
+            exporter_ctx.set_topic_set(topic_set);
+            let exporter_node = test_node("topic_exporter");
+            let mut exporter_user_cfg = NodeUserConfig::new_exporter_config(TOPIC_EXPORTER_URN);
+            exporter_user_cfg.config = json!({"topic": "ingress"});
+            let mut exporter = (TOPIC_EXPORTER.create)(
+                exporter_ctx,
+                exporter_node.clone(),
+                Arc::new(exporter_user_cfg),
+                &ExporterConfig::new("topic_exporter"),
+                &otel_arrow_dfe_engine::capability::registry::Capabilities::empty(),
+            )
+            .expect("topic exporter should be created");
+            let (exporter_input_tx, exporter_input_rx) = create_not_send_channel::<OtapPdata>(8);
+            exporter
+                .set_pdata_receiver(
+                    exporter_node,
+                    PDataReceiver::Local(LocalReceiver::mpsc(exporter_input_rx)),
+                )
+                .expect("exporter input channel should be wired");
+            let exporter_ctrl = exporter.control_sender();
+            let (runtime_ctrl_tx, _runtime_ctrl_rx) = runtime_ctrl_msg_channel::<OtapPdata>(32);
+            let (pipeline_completion_tx, mut pipeline_completion_rx) =
+                pipeline_completion_msg_channel::<OtapPdata>(32);
+            let (_metrics_rx, metrics_reporter) = MetricsReporter::create_new_and_receiver(64);
+            let exporter_task = tokio::task::spawn_local(async move {
+                exporter
+                    .start(
+                        runtime_ctrl_tx,
+                        pipeline_completion_tx,
+                        metrics_reporter,
+                        Interests::NODE_INPUT_METRICS,
+                        otel_arrow_dfe_engine::testing::test_pipeline_runtime_services(),
+                    )
+                    .await
+            });
+            let mut subscriber = base_handle
+                .subscribe(
+                    SubscriptionMode::Balanced {
+                        group: "workers".into(),
+                    },
+                    SubscriberOptions::default(),
+                )
+                .expect("topic subscriber should be created");
+
+            let records = PdataArrowRecordSet::new(
+                PdataRepresentation::new(
+                    PdataRepresentationId::new("test.signalless"),
+                    RepresentationVersion::new(1, 0),
+                ),
+                SignalSet::empty(),
+                1,
+                std::iter::empty(),
+            )
+            .expect("valid record set without a signal");
+            let upstream_calldata = TestCallData::default();
+            exporter_input_tx
+                .send(
+                    OtapPdata::new_todo_context(OtapPayload::from_pdata_arrow(records))
+                        .test_subscribe_to(
+                            Interests::ACKS | Interests::NACKS,
+                            upstream_calldata.clone().into(),
+                            4242,
+                        ),
+                )
+                .expect("failed to send pdata to topic exporter");
+
+            let envelope = match tokio::time::timeout(Duration::from_secs(2), subscriber.recv())
+                .await
+                .expect("timed out waiting for topic message")
+                .expect("topic subscription closed unexpectedly")
+            {
+                otel_arrow_dfe_engine::topic::RecvItem::Message(env) => env,
+                other => panic!("unexpected topic receive item: {other:?}"),
+            };
+            assert_eq!(envelope.payload.semantic_signals(), SignalSet::empty());
+            subscriber
+                .nack_with(
+                    envelope.id,
+                    TopicNack {
+                        reason: Arc::from("bundle refused"),
+                        permanent: true,
+                        cause: NackCause::Refused,
+                    },
+                )
+                .expect("topic nack should succeed");
+
+            let nack = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let msg = pipeline_completion_rx
+                        .recv()
+                        .await
+                        .expect("pipeline-completion channel closed unexpectedly");
+                    if let PipelineCompletionMsg::DeliverNack { nack } = msg {
+                        break nack;
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for upstream nack control");
+            let (node_id, nack) = next_nack(nack).expect("nack should route to the subscriber");
+            assert_eq!(node_id, 4242);
+            assert_eq!(nack.reason, "bundle refused");
+            assert!(nack.permanent);
+            assert_eq!(nack.cause, NackCause::Refused);
+            assert_eq!(nack.refused.semantic_signals(), SignalSet::empty());
+            let got: TestCallData = nack
+                .unwind
+                .route
+                .calldata
+                .try_into()
+                .expect("nack calldata should parse");
+            assert_eq!(got, upstream_calldata);
+
+            exporter_ctrl
+                .send(NodeControlMsg::Shutdown {
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    reason: "test shutdown".to_owned(),
+                })
+                .await
+                .expect("exporter shutdown should be sent");
+            let terminal = exporter_task
+                .await
+                .expect("exporter task should join")
+                .expect("exporter should stop cleanly");
+            assert!(
+                terminal
+                    .metrics()
+                    .iter()
+                    .all(|snapshot| { snapshot.measurement_attribute_value("signal").is_none() }),
+                "no per-signal metric may count pdata without a signal"
             );
         });
     }

@@ -23,14 +23,16 @@
 //! - **TopicSet**: insert/get/remove semantics, overwrite returns previous,
 //!   remove-does-not-close, clone-shares-state.
 
+use crate::control::NackCause;
 use crate::error::Error;
 use crate::topic::backend::{InMemoryBackend, SubscriptionBackend};
 use crate::topic::subscription::{DeliveryBackend, DeliveryStorageKind};
 use crate::topic::topic::{BroadcastReadResult, FastBroadcastRing};
 use crate::topic::types::{
     AckFromResult, BroadcastSubscriberId, Envelope, NackFromResult, PublishOutcome, RecvItem,
-    RoutingKey, SubscriberOptions, SubscriptionMode, TopicOptions, TopicPublishOutcomeConfig,
-    TrackedPublishOutcome, TrackedPublishPermit, TrackedPublishTracker, TrackedTryPublishOutcome,
+    RoutingKey, SubscriberOptions, SubscriptionMode, TopicNack, TopicOptions,
+    TopicPublishOutcomeConfig, TrackedPublishOutcome, TrackedPublishPermit, TrackedPublishTracker,
+    TrackedTryPublishOutcome,
 };
 use crate::topic::{
     Delivery, RecvDelivery, Subscription, TopicBroker, TopicHandle, TopicSet, TrackedTopicPublisher,
@@ -923,7 +925,7 @@ async fn opaque_delivery_fallback_still_works() {
             Ok(())
         }
 
-        fn nack(&self, _id: u64, _reason: Arc<str>) -> Result<(), Error> {
+        fn nack(&self, _id: u64, _nack: TopicNack) -> Result<(), Error> {
             Ok(())
         }
     }
@@ -977,9 +979,7 @@ async fn tracked_delivery_abort_resolves_publish_outcome() {
         .unwrap();
     assert_eq!(
         receipt.wait_for_outcome().await,
-        TrackedPublishOutcome::Nack {
-            reason: Arc::from("downstream rejected before forward"),
-        }
+        TrackedPublishOutcome::Nack(TopicNack::transient("downstream rejected before forward"))
     );
 }
 
@@ -1123,10 +1123,74 @@ async fn tracked_publish_outcomes_received_when_enabled() {
     );
     assert_eq!(
         receipt2.wait_for_outcome().await,
-        TrackedPublishOutcome::Nack {
-            reason: Arc::from("bad data"),
-        }
+        TrackedPublishOutcome::Nack(TopicNack::transient("bad data"))
     );
+}
+
+/// Scenario: Subscribers of a balanced topic, a keyed balanced topic and an
+/// `all`-mode broadcast topic nack tracked publishes with `nack_with`, once
+/// permanently and once transiently, each with a cause.
+/// Guarantees: Every publisher outcome carries the subscriber's reason,
+/// permanence and cause unchanged, so a permanent Nack is not downgraded to a
+/// transient one across the topic.
+#[tokio::test]
+async fn tracked_nack_keeps_permanence_and_cause() {
+    let permanent = TopicNack {
+        reason: Arc::from("refused downstream"),
+        permanent: true,
+        cause: NackCause::Refused,
+    };
+    let transient = TopicNack {
+        reason: Arc::from("busy downstream"),
+        permanent: false,
+        cause: NackCause::RouteFull,
+    };
+    let broker = TopicBroker::<u64>::new();
+    let balanced = broker
+        .create_in_memory_topic("nack-balanced", TopicOptions::default())
+        .unwrap();
+    let keyed = keyed_topic(&broker, "nack-keyed", 16);
+    let broadcast = all_mode_topic(
+        &broker,
+        "nack-broadcast",
+        16,
+        TopicBroadcastOnLagPolicy::DropOldest,
+    );
+
+    for (topic, mode) in [
+        (
+            &balanced,
+            SubscriptionMode::Balanced {
+                group: SubscriptionGroupName::from("g"),
+            },
+        ),
+        (
+            &keyed,
+            SubscriptionMode::Balanced {
+                group: SubscriptionGroupName::from("g"),
+            },
+        ),
+        (&broadcast, SubscriptionMode::Broadcast),
+    ] {
+        let mut sub = topic.subscribe(mode, SubscriberOptions::default()).unwrap();
+        let publisher = topic.tracked_publisher();
+        for (key, nack) in [(1, &permanent), (2, &transient)] {
+            let key = if topic.keyed_routing() {
+                routing_key(key)
+            } else {
+                None
+            };
+            let receipt = publisher.publish_keyed(Arc::new(1), key).await.unwrap();
+            let id = recv_message_id(sub.recv().await);
+            sub.nack_with(id, nack.clone()).unwrap();
+            assert_eq!(
+                receipt.wait_for_outcome().await,
+                TrackedPublishOutcome::Nack(nack.clone()),
+                "topic `{}`",
+                topic.name()
+            );
+        }
+    }
 }
 
 // Publishing without the tracked publisher means ack/nack returns MessageNotTracked.
@@ -1973,7 +2037,9 @@ async fn broadcast_all_mode_single_nack_resolves_nack() {
     sub2.nack(id2, Arc::from("downstream rejected")).unwrap();
 
     match receipt.wait_for_outcome().await {
-        TrackedPublishOutcome::Nack { reason } => assert_eq!(&*reason, "downstream rejected"),
+        TrackedPublishOutcome::Nack(TopicNack { reason, .. }) => {
+            assert_eq!(&*reason, "downstream rejected")
+        }
         other => panic!("expected Nack, got {other:?}"),
     }
 }
@@ -2008,7 +2074,7 @@ async fn broadcast_all_mode_lag_disconnect_before_ack_nacks() {
 
     assert!(matches!(
         receipt.wait_for_outcome().await,
-        TrackedPublishOutcome::Nack { .. }
+        TrackedPublishOutcome::Nack(_)
     ));
 }
 
@@ -2048,7 +2114,7 @@ async fn broadcast_all_mode_lag_drop_oldest_before_ack_nacks() {
 
     assert!(matches!(
         receipt.wait_for_outcome().await,
-        TrackedPublishOutcome::Nack { .. }
+        TrackedPublishOutcome::Nack(_)
     ));
 }
 
@@ -2077,7 +2143,7 @@ async fn broadcast_all_mode_drop_before_ack_nacks() {
 
     assert!(matches!(
         receipt.wait_for_outcome().await,
-        TrackedPublishOutcome::Nack { .. }
+        TrackedPublishOutcome::Nack(_)
     ));
 }
 
@@ -2098,7 +2164,7 @@ async fn broadcast_all_mode_zero_subscribers_nacks_immediately() {
 
     assert!(matches!(
         receipt.wait_for_outcome().await,
-        TrackedPublishOutcome::Nack { reason }
+        TrackedPublishOutcome::Nack(TopicNack { reason, .. })
             if reason.as_ref() == "broadcast publish had no eligible subscribers"
     ));
 }
@@ -2166,7 +2232,7 @@ async fn broadcast_all_mode_multi_message_nacks_only_unacked() {
     drop(sub);
     assert!(matches!(
         receipt2.wait_for_outcome().await,
-        TrackedPublishOutcome::Nack { .. }
+        TrackedPublishOutcome::Nack(_)
     ));
 }
 
@@ -2230,7 +2296,7 @@ async fn broadcast_all_mode_disconnect_then_ack_keeps_nack() {
 
     assert!(matches!(
         receipt.wait_for_outcome().await,
-        TrackedPublishOutcome::Nack { .. }
+        TrackedPublishOutcome::Nack(_)
     ));
 }
 
@@ -2866,29 +2932,45 @@ async fn consensus_nack_from_respects_pending_membership() {
 
     // Subscriber 1's later Nack is ignored: it no longer requires the message.
     assert_eq!(
-        tracker.resolve_nack_from(1, BroadcastSubscriberId(1), Arc::from("retraction")),
+        tracker.resolve_nack_from(
+            1,
+            BroadcastSubscriberId(1),
+            TopicNack::transient("retraction")
+        ),
         NackFromResult::NotRequired
     );
 
     // Subscriber 2 still requires the message: its Nack resolves the entry.
     assert_eq!(
-        tracker.resolve_nack_from(1, BroadcastSubscriberId(2), Arc::from("rejected")),
+        tracker.resolve_nack_from(
+            1,
+            BroadcastSubscriberId(2),
+            TopicNack::transient("rejected")
+        ),
         NackFromResult::Resolved
     );
 
     // Once resolved (and removed) the message id is no longer tracked.
     assert_eq!(
-        tracker.resolve_nack_from(1, BroadcastSubscriberId(2), Arc::from("again")),
+        tracker.resolve_nack_from(1, BroadcastSubscriberId(2), TopicNack::transient("again")),
         NackFromResult::NotTracked
     );
     assert_eq!(
-        tracker.resolve_nack_from(999, BroadcastSubscriberId(1), Arc::from("unknown")),
+        tracker.resolve_nack_from(
+            999,
+            BroadcastSubscriberId(1),
+            TopicNack::transient("unknown")
+        ),
         NackFromResult::NotTracked
     );
 
     let first_receipt = tracker.register(2, Duration::from_secs(30), consensus_permit());
     assert_eq!(
-        tracker.resolve_nack_from(2, BroadcastSubscriberId(1), Arc::from("wrong mode")),
+        tracker.resolve_nack_from(
+            2,
+            BroadcastSubscriberId(1),
+            TopicNack::transient("wrong mode")
+        ),
         NackFromResult::NotTracked
     );
     assert!(tracker.resolve(2, TrackedPublishOutcome::Ack));
@@ -2913,7 +2995,7 @@ async fn consensus_empty_set_resolves_nack_immediately() {
 
     assert!(matches!(
         receipt.wait_for_outcome().await,
-        TrackedPublishOutcome::Nack { reason }
+        TrackedPublishOutcome::Nack(TopicNack { reason, .. })
             if reason.as_ref() == "broadcast publish had no eligible subscribers"
     ));
     assert_eq!(
@@ -2966,7 +3048,9 @@ async fn consensus_subscriber_disappearance_nacks_outstanding() {
     );
 
     match receipt.wait_for_outcome().await {
-        TrackedPublishOutcome::Nack { reason } => assert_eq!(&*reason, "subscriber disconnected"),
+        TrackedPublishOutcome::Nack(TopicNack { reason, .. }) => {
+            assert_eq!(&*reason, "subscriber disconnected")
+        }
         other => panic!("expected Nack, got {other:?}"),
     }
     assert_eq!(
@@ -2998,7 +3082,7 @@ async fn consensus_disappearance_only_nacks_entries_requiring_subscriber() {
 
     assert!(matches!(
         r1.wait_for_outcome().await,
-        TrackedPublishOutcome::Nack { .. }
+        TrackedPublishOutcome::Nack(_)
     ));
     assert_eq!(
         tracker.resolve_ack_from(2, BroadcastSubscriberId(2)),
@@ -3038,7 +3122,9 @@ async fn consensus_nack_owed_before_respects_seq_threshold() {
     );
 
     match skipped.wait_for_outcome().await {
-        TrackedPublishOutcome::Nack { reason } => assert_eq!(&*reason, "lagged past message"),
+        TrackedPublishOutcome::Nack(TopicNack { reason, .. }) => {
+            assert_eq!(&*reason, "lagged past message")
+        }
         other => panic!("expected Nack for skipped message, got {other:?}"),
     }
 
@@ -3069,15 +3155,10 @@ async fn consensus_single_resolve_nack_overrides_consensus() {
         tracker.resolve_ack_from(1, BroadcastSubscriberId(1)),
         AckFromResult::StillPending
     );
-    assert!(tracker.resolve(
-        1,
-        TrackedPublishOutcome::Nack {
-            reason: Arc::from("boom")
-        }
-    ));
+    assert!(tracker.resolve(1, TrackedPublishOutcome::Nack(TopicNack::transient("boom"))));
     assert!(matches!(
         receipt.wait_for_outcome().await,
-        TrackedPublishOutcome::Nack { .. }
+        TrackedPublishOutcome::Nack(_)
     ));
     assert_eq!(
         tracker.resolve_ack_from(1, BroadcastSubscriberId(2)),
@@ -3396,9 +3477,9 @@ async fn broadcast_ring_stale_commit_does_not_overwrite_newer_wrapped_sequence()
     if !committed {
         let _ = tracker.resolve(
             stale_seq,
-            TrackedPublishOutcome::Nack {
-                reason: Arc::from("broadcast message was overtaken before ring commit"),
-            },
+            TrackedPublishOutcome::Nack(TopicNack::transient(
+                "broadcast message was overtaken before ring commit",
+            )),
         );
     }
 
@@ -3411,7 +3492,7 @@ async fn broadcast_ring_stale_commit_does_not_overwrite_newer_wrapped_sequence()
     }
     assert!(matches!(
         receipt.wait_for_outcome().await,
-        TrackedPublishOutcome::Nack { .. }
+        TrackedPublishOutcome::Nack(_)
     ));
 }
 
@@ -3724,11 +3805,11 @@ async fn keyed_balanced_ack_nack_and_abandon_release_key_once() {
     assert_eq!(acked.wait_for_outcome().await, TrackedPublishOutcome::Ack);
     assert!(matches!(
         nacked.wait_for_outcome().await,
-        TrackedPublishOutcome::Nack { .. }
+        TrackedPublishOutcome::Nack(_)
     ));
     assert!(matches!(
         abandoned.wait_for_outcome().await,
-        TrackedPublishOutcome::Nack { .. }
+        TrackedPublishOutcome::Nack(_)
     ));
 }
 
@@ -3850,7 +3931,7 @@ async fn keyed_balanced_consumer_departure_releases_keys() {
     drop(first);
 
     match queued.wait_for_outcome().await {
-        TrackedPublishOutcome::Nack { reason } => {
+        TrackedPublishOutcome::Nack(TopicNack { reason, .. }) => {
             assert_eq!(&*reason, "balanced consumer departed");
         }
         other => panic!("unexpected outcome {other:?}"),
@@ -3866,7 +3947,7 @@ async fn keyed_balanced_consumer_departure_releases_keys() {
     drop(delivery);
     assert!(matches!(
         held.wait_for_outcome().await,
-        TrackedPublishOutcome::Nack { .. }
+        TrackedPublishOutcome::Nack(_)
     ));
     assert_eq!(keyed_state(&topic), (1, vec![1]));
 

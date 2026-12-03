@@ -12,7 +12,11 @@
 
 The topic exporter publishes pdata to a named in-process topic declared in the
 runtime configuration. It can bridge end-to-end ACK/NACK outcomes when the
-topic declaration enables ack propagation.
+topic declaration enables ack propagation. A downstream NACK keeps its reason,
+permanence and cause when it is bridged back.
+
+The exporter accepts every pdata representation, including pluggable Arrow
+record sets without a semantic signal, and publishes them unchanged.
 
 ## Getting Started
 
@@ -70,6 +74,8 @@ for routing rules and limits.
 
 These tables list telemetry emitted directly by this node. Common engine
 runtime metric sets may also be attached by the pipeline telemetry policy.
+Metrics with a `signal` attribute do not count pdata without exactly one
+semantic signal.
 
 ### Metric Sets
 

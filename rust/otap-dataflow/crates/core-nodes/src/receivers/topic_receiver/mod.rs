@@ -28,7 +28,7 @@ use otel_arrow_dfe_engine::node::NodeId;
 use otel_arrow_dfe_engine::receiver::ReceiverWrapper;
 use otel_arrow_dfe_engine::terminal_state::TerminalState;
 use otel_arrow_dfe_engine::topic::{
-    Delivery, RecvDelivery, SubscriberOptions, Subscription, SubscriptionMode,
+    Delivery, RecvDelivery, SubscriberOptions, Subscription, SubscriptionMode, TopicNack,
 };
 use otel_arrow_dfe_engine::{
     Interests, MessageSourceLocalEffectHandlerExtension, ProducerEffectHandlerExtension,
@@ -370,7 +370,7 @@ impl local::Receiver<OtapPdata> for TopicReceiver {
                                         Self::decode_topic_message_id(&nack.unwind.route.calldata)
                                     {
                                         let _ = pending_tracked_message_ids.remove(&message_id);
-                                        match subscription.nack(message_id, nack.reason.as_str()) {
+                                        match subscription.nack_with(message_id, TopicNack::from(&nack)) {
                                             Ok(()) => metrics.record_bridge(BridgeControl::Nack, BridgeResult::Success),
                                             Err(Error::MessageNotTracked) => {
                                                 metrics.record_bridge(BridgeControl::Nack, BridgeResult::InvalidOrUntrackedId);
@@ -528,7 +528,7 @@ impl local::Receiver<OtapPdata> for TopicReceiver {
                                     Self::decode_topic_message_id(&nack.unwind.route.calldata)
                                 {
                                     let _ = pending_tracked_message_ids.remove(&message_id);
-                                    match subscription.nack(message_id, nack.reason.as_str()) {
+                                    match subscription.nack_with(message_id, TopicNack::from(&nack)) {
                                         Ok(()) => metrics.record_bridge(BridgeControl::Nack, BridgeResult::Success),
                                         Err(Error::MessageNotTracked) => {
                                             metrics.record_bridge(BridgeControl::Nack, BridgeResult::InvalidOrUntrackedId);

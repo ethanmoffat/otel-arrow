@@ -37,7 +37,7 @@ use crate::error::Error;
 use crate::topic::subscription::RecvDelivery;
 use crate::topic::topic::TopicInner;
 use crate::topic::types::{
-    PublishOutcome, RoutingKey, SubscriberOptions, TopicOptions, TrackedPublishPermit,
+    PublishOutcome, RoutingKey, SubscriberOptions, TopicNack, TopicOptions, TrackedPublishPermit,
     TrackedPublishReceipt, TrackedTryPublishOutcome,
 };
 use otel_arrow_dfe_config::topic::TopicBroadcastOnLagPolicy;
@@ -174,11 +174,9 @@ pub trait SubscriptionBackend<T: Send + Sync + 'static>: Send {
     fn poll_recv_delivery(&mut self, cx: &mut Context<'_>) -> Poll<Result<RecvDelivery<T>, Error>>;
     /// Ack a previously received message id.
     fn ack(&self, id: u64) -> Result<(), Error>;
-    /// `reason` is `Arc<str>` (not `impl Into<Arc<str>>`) for object safety.
-    /// The `Subscription` wrapper provides the ergonomic `impl Into` conversion.
-    ///
-    /// Nack a previously received message id.
-    fn nack(&self, id: u64, reason: Arc<str>) -> Result<(), Error>;
+    /// Nack a previously received message id, carrying `nack` back to a
+    /// tracked publisher.
+    fn nack(&self, id: u64, nack: TopicNack) -> Result<(), Error>;
 }
 
 /// The default in-memory backend.

@@ -12,7 +12,9 @@
 
 The topic receiver subscribes to a named in-process topic and forwards received
 pdata into its pipeline. It supports broadcast subscriptions and balanced
-consumer groups.
+consumer groups. Pdata of any representation is forwarded unchanged, and a
+downstream NACK is bridged back to the topic with its reason, permanence and
+cause.
 
 ## Getting Started
 

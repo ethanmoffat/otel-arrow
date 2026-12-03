@@ -7,8 +7,8 @@
 //! empty signal set, subscribes each one to Acks and Nacks through
 //! `AckSlot::subscribe`, and reports every waiter's outcome. It uses
 //! `AckRegistry::single`, so neither the receiver nor the routing reads a
-//! signal. A scripted exporter acks or nacks each message according to the
-//! label carried in the record set's metadata.
+//! signal. A scripted exporter acks, nacks or holds each message according to
+//! the label carried in the record set's metadata.
 
 use async_trait::async_trait;
 use linkme::distributed_slice;
@@ -20,8 +20,12 @@ use otel_arrow_dfe_config::node::NodeUserConfig;
 use otel_arrow_dfe_config::observed_state::{ObservedStateSettings, SendPolicy};
 use otel_arrow_dfe_config::pipeline::{PipelineConfig, PipelineConfigBuilder, PipelineType};
 use otel_arrow_dfe_config::policy::{ChannelCapacityPolicy, TelemetryPolicy};
-use otel_arrow_dfe_config::{DeployedPipelineKey, PipelineGroupId, PipelineId, SignalSet};
+use otel_arrow_dfe_config::{
+    DeployedPipelineKey, PipelineGroupId, PipelineId, SignalSet, TopicName,
+};
 use otel_arrow_dfe_core_nodes::exporters::noop_exporter::NOOP_EXPORTER_URN;
+use otel_arrow_dfe_core_nodes::exporters::topic_exporter::TOPIC_EXPORTER_URN;
+use otel_arrow_dfe_core_nodes::receivers::topic_receiver::TOPIC_RECEIVER_URN;
 use otel_arrow_dfe_engine::config::{ExporterConfig, ReceiverConfig};
 use otel_arrow_dfe_engine::context::{ControllerContext, PipelineContext};
 use otel_arrow_dfe_engine::control::{
@@ -40,7 +44,9 @@ use otel_arrow_dfe_engine::shared::receiver as shared;
 use otel_arrow_dfe_engine::terminal_state::TerminalState;
 use otel_arrow_dfe_engine::testing::install_test_context_bindings;
 use otel_arrow_dfe_engine::testing::receiver::TestRuntime;
-use otel_arrow_dfe_engine::topic::TopicSet;
+use otel_arrow_dfe_engine::topic::{
+    PipelineTopicBinding, TopicAckPropagationMode, TopicBroker, TopicOptions, TopicSet,
+};
 use otel_arrow_dfe_engine::wiring_contract::{PdataWiringContract, WiringContract};
 use otel_arrow_dfe_engine::{
     ConsumerEffectHandlerExtension, ExporterFactory, Interests, ProducerEffectHandlerExtension,
@@ -129,12 +135,15 @@ type WaiterResult = Result<Result<(), NackMsg<OtapPdata>>, AckWaiterClosed>;
 enum TestEvent {
     /// A receiver waiter completed.
     Outcome { label: String, result: WaiterResult },
+    /// The scripted exporter received a message.
+    Exported { exporter: String, label: String },
 }
 
 /// Channels a test shares with the nodes whose config names its fixture.
 #[derive(Clone)]
 struct FixtureLinks {
     events: mpsc::UnboundedSender<TestEvent>,
+    release: watch::Receiver<bool>,
 }
 
 static FIXTURES: LazyLock<Mutex<HashMap<String, FixtureLinks>>> =
@@ -148,19 +157,31 @@ fn fixture_links(id: &str) -> Option<FixtureLinks> {
 struct Fixture {
     id: String,
     events: mpsc::UnboundedReceiver<TestEvent>,
+    release: watch::Sender<bool>,
 }
 
 impl Fixture {
     fn new(id: &str) -> Self {
         let (events_tx, events) = mpsc::unbounded_channel();
-        let previous = FIXTURES
-            .lock()
-            .insert(id.to_owned(), FixtureLinks { events: events_tx });
+        let (release, release_rx) = watch::channel(false);
+        let previous = FIXTURES.lock().insert(
+            id.to_owned(),
+            FixtureLinks {
+                events: events_tx,
+                release: release_rx,
+            },
+        );
         assert!(previous.is_none(), "fixture ID `{id}` must be unique");
         Self {
             id: id.to_owned(),
             events,
+            release,
         }
+    }
+
+    /// Lets the scripted exporters ack every held message.
+    fn release_held(&self) {
+        let _ = self.release.send(true);
     }
 
     async fn next_event(&mut self) -> TestEvent {
@@ -174,13 +195,27 @@ impl Fixture {
     async fn outcomes(&mut self, count: usize) -> HashMap<String, WaiterResult> {
         let mut outcomes = HashMap::new();
         while outcomes.len() < count {
-            let TestEvent::Outcome { label, result } = self.next_event().await;
-            assert!(
-                outcomes.insert(label.clone(), result).is_none(),
-                "waiter `{label}` completed twice"
-            );
+            if let TestEvent::Outcome { label, result } = self.next_event().await {
+                assert!(
+                    outcomes.insert(label.clone(), result).is_none(),
+                    "waiter `{label}` completed twice"
+                );
+            }
         }
         outcomes
+    }
+
+    /// Collects `count` exported labels in arrival order, per exporter.
+    async fn exported(&mut self, count: usize) -> HashMap<String, Vec<String>> {
+        let mut exported: HashMap<String, Vec<String>> = HashMap::new();
+        let mut seen = 0;
+        while seen < count {
+            if let TestEvent::Exported { exporter, label } = self.next_event().await {
+                exported.entry(exporter).or_default().push(label);
+                seen += 1;
+            }
+        }
+        exported
     }
 }
 
@@ -435,9 +470,13 @@ static SHARED_SIGNALLESS_RECEIVER: ReceiverFactory<OtapPdata> = ReceiverFactory 
 
 /* -------- Scripted exporter -------- */
 
-/// Exporter that acts on each message's label: `permanent-*` and
-/// `transient-*` nack with distinct causes, and anything else is acked.
-struct ScriptedExporter;
+/// Exporter that reports every message to its fixture and then acts on its
+/// label: `permanent-*` and `transient-*` nack with distinct causes, `hold-*`
+/// is acked once the test releases held messages, and anything else is acked.
+struct ScriptedExporter {
+    name: String,
+    links: Option<FixtureLinks>,
+}
 
 #[allow(unsafe_code)]
 #[distributed_slice(OTAP_EXPORTER_FACTORIES)]
@@ -449,8 +488,20 @@ static SCRIPTED_EXPORTER: ExporterFactory<OtapPdata> = ExporterFactory {
          node_config: Arc<NodeUserConfig>,
          exporter_config: &ExporterConfig,
          _capabilities: &otel_arrow_dfe_engine::capability::registry::Capabilities| {
+            let field = |name: &str| {
+                node_config
+                    .config
+                    .get(name)
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            let exporter = ScriptedExporter {
+                name: field("name"),
+                links: fixture_links(&field("fixture")),
+            };
             Ok(ExporterWrapper::local(
-                ScriptedExporter,
+                exporter,
                 node,
                 node_config,
                 exporter_config,
@@ -468,32 +519,58 @@ impl Exporter<OtapPdata> for ScriptedExporter {
         mut msg_chan: ExporterInbox<OtapPdata>,
         effect_handler: ExporterEffectHandler<OtapPdata>,
     ) -> Result<TerminalState, Error> {
+        let mut release = self.links.as_ref().map(|links| links.release.clone());
+        let mut held = Vec::new();
         loop {
-            match msg_chan.recv().await? {
-                Message::Control(NodeControlMsg::Shutdown { .. }) => break,
-                Message::PData(data) => {
-                    let label = label_of(&data).unwrap_or_default();
-                    if label.starts_with("permanent") {
-                        effect_handler
-                            .notify_nack(NackMsg::new_permanent_with_cause(
-                                PERMANENT_REASON,
-                                data,
-                                NackCause::Refused,
-                            ))
-                            .await?;
-                    } else if label.starts_with("transient") {
-                        effect_handler
-                            .notify_nack(NackMsg::new_with_cause(
-                                TRANSIENT_REASON,
-                                data,
-                                NackCause::RouteFull,
-                            ))
-                            .await?;
-                    } else {
-                        effect_handler.notify_ack(AckMsg::new(data)).await?;
+            tokio::select! {
+                msg = msg_chan.recv() => match msg? {
+                    Message::Control(NodeControlMsg::Shutdown { .. }) => break,
+                    Message::PData(data) => {
+                        let label = label_of(&data).unwrap_or_default();
+                        if let Some(links) = &self.links {
+                            let _ = links.events.send(TestEvent::Exported {
+                                exporter: self.name.clone(),
+                                label: label.clone(),
+                            });
+                        }
+                        if label.starts_with("permanent") {
+                            effect_handler
+                                .notify_nack(NackMsg::new_permanent_with_cause(
+                                    PERMANENT_REASON,
+                                    data,
+                                    NackCause::Refused,
+                                ))
+                                .await?;
+                        } else if label.starts_with("transient") {
+                            effect_handler
+                                .notify_nack(NackMsg::new_with_cause(
+                                    TRANSIENT_REASON,
+                                    data,
+                                    NackCause::RouteFull,
+                                ))
+                                .await?;
+                        } else if label.starts_with("hold")
+                            && !release.as_ref().is_some_and(|release| *release.borrow())
+                        {
+                            held.push(data);
+                        } else {
+                            effect_handler.notify_ack(AckMsg::new(data)).await?;
+                        }
+                    }
+                    Message::Control(_) => {}
+                },
+                released = async {
+                    match release.as_mut() {
+                        Some(release) => release.wait_for(|released| *released).await.is_ok(),
+                        None => std::future::pending().await,
+                    }
+                }, if !held.is_empty() => {
+                    if released {
+                        for data in held.drain(..) {
+                            effect_handler.notify_ack(AckMsg::new(data)).await?;
+                        }
                     }
                 }
-                Message::Control(_) => {}
             }
         }
         Ok(TerminalState::default())
@@ -640,6 +717,10 @@ fn receiver_config(fixture: &str, messages: &[(&str, Option<&str>)]) -> serde_js
     json!({"fixture": fixture, "messages": messages})
 }
 
+fn scripted_exporter_config(fixture: &str, name: &str) -> serde_json::Value {
+    json!({"fixture": fixture, "name": name})
+}
+
 /// Builds `receiver -> exporter`.
 fn direct_pipeline(
     receiver_urn: &'static str,
@@ -776,6 +857,240 @@ fn local_receiver_waiters_get_permanent_and_transient_nacks() {
 #[test]
 fn shared_receiver_waiters_get_permanent_and_transient_nacks() {
     run_direct_nacks(true);
+}
+
+/* -------- Tests: receiver -> topic -> exporter -------- */
+
+const TOPIC: &str = "signalless";
+
+/// Creates one in-memory topic, bound with Ack and Nack propagation, that
+/// producer and consumer pipelines share.
+fn topic_set(options: TopicOptions) -> (TopicBroker<OtapPdata>, TopicSet<OtapPdata>) {
+    let broker = TopicBroker::new();
+    let name = TopicName::parse(TOPIC).expect("valid topic name");
+    let handle = broker
+        .create_in_memory_topic(name.clone(), options)
+        .expect("topic is created");
+    let topics = TopicSet::new("signalless");
+    _ = topics.insert(
+        name,
+        PipelineTopicBinding::new(handle)
+            .with_default_ack_propagation_mode(TopicAckPropagationMode::Auto),
+    );
+    (broker, topics)
+}
+
+/// Builds `receiver -> topic exporter`.
+fn producer_pipeline(
+    receiver_urn: &'static str,
+    receiver_config: serde_json::Value,
+    exporter_config: serde_json::Value,
+) -> impl FnOnce(&PipelineGroupId, &PipelineId) -> PipelineConfig {
+    direct_pipeline(
+        receiver_urn,
+        receiver_config,
+        TOPIC_EXPORTER_URN,
+        Some(exporter_config),
+    )
+}
+
+/// Builds `topic receiver -> exporter` in the `workers` consumer group.
+fn consumer_pipeline(
+    exporter_urn: &'static str,
+    exporter_config: Option<serde_json::Value>,
+) -> impl FnOnce(&PipelineGroupId, &PipelineId) -> PipelineConfig {
+    direct_pipeline(
+        TOPIC_RECEIVER_URN,
+        json!({"topic": TOPIC, "subscription": {"mode": "balanced", "group": "workers"}}),
+        exporter_urn,
+        exporter_config,
+    )
+}
+
+fn run_topic_ack(shared: bool) {
+    let fixture_id = format!("topic-ack-{shared}");
+    let mut fixture = Fixture::new(&fixture_id);
+    let (_broker, topics) = topic_set(TopicOptions::BalancedOnly { capacity: 16 });
+    // The consumer subscribes while it is built, before anything is published.
+    let consumer = RunningPipeline::start(
+        &format!("{fixture_id}-consumer"),
+        1,
+        consumer_pipeline(NOOP_EXPORTER_URN, None),
+        Some(topics.clone()),
+    );
+    let producer = RunningPipeline::start(
+        &format!("{fixture_id}-producer"),
+        0,
+        producer_pipeline(
+            receiver_urn(shared),
+            receiver_config(&fixture_id, &[("ack-0", None), ("ack-1", None)]),
+            json!({"topic": TOPIC}),
+        ),
+        Some(topics),
+    );
+    let outcomes = block_on(fixture.outcomes(2));
+    producer.shutdown();
+    consumer.shutdown();
+    assert_ack(&outcomes, "ack-0");
+    assert_ack(&outcomes, "ack-1");
+}
+
+fn run_topic_nacks(shared: bool) {
+    let fixture_id = format!("topic-nacks-{shared}");
+    let mut fixture = Fixture::new(&fixture_id);
+    let (_broker, topics) = topic_set(TopicOptions::BalancedOnly { capacity: 16 });
+    let consumer = RunningPipeline::start(
+        &format!("{fixture_id}-consumer"),
+        1,
+        consumer_pipeline(
+            SCRIPTED_EXPORTER_URN,
+            Some(scripted_exporter_config(&fixture_id, "consumer")),
+        ),
+        Some(topics.clone()),
+    );
+    let producer = RunningPipeline::start(
+        &format!("{fixture_id}-producer"),
+        0,
+        producer_pipeline(
+            receiver_urn(shared),
+            receiver_config(&fixture_id, &[("permanent-0", None), ("transient-0", None)]),
+            json!({"topic": TOPIC}),
+        ),
+        Some(topics),
+    );
+    let outcomes = block_on(fixture.outcomes(2));
+    producer.shutdown();
+    consumer.shutdown();
+    assert_nack(
+        &outcomes,
+        "permanent-0",
+        PERMANENT_REASON,
+        true,
+        NackCause::Refused,
+    );
+    assert_nack(
+        &outcomes,
+        "transient-0",
+        TRANSIENT_REASON,
+        false,
+        NackCause::RouteFull,
+    );
+}
+
+/// Scenario: a local receiver sends record sets without a semantic signal,
+/// subscribed to Acks and Nacks, through a topic exporter and a topic receiver
+/// in another pipeline to the noop exporter.
+/// Guarantees: the topic publishes and delivers them, and each Ack returns
+/// across the topic to the receiver's waiter.
+#[test]
+fn local_receiver_through_topic_to_noop_exporter_acks_signalless_pdata() {
+    run_topic_ack(false);
+}
+
+/// Scenario: a shared receiver sends record sets without a semantic signal,
+/// subscribed to Acks and Nacks, through a topic exporter and a topic receiver
+/// in another pipeline to the noop exporter.
+/// Guarantees: the topic publishes and delivers them, and each Ack returns
+/// across the topic to the receiver's waiter.
+#[test]
+fn shared_receiver_through_topic_to_noop_exporter_acks_signalless_pdata() {
+    run_topic_ack(true);
+}
+
+/// Scenario: a local receiver sends record sets without a semantic signal
+/// through a topic to an exporter in another pipeline that nacks one
+/// permanently and one transiently, each with a cause.
+/// Guarantees: each Nack returns across the topic to its waiter with reason,
+/// permanence and cause unchanged.
+#[test]
+fn local_receiver_through_topic_gets_permanent_and_transient_nacks() {
+    run_topic_nacks(false);
+}
+
+/// Scenario: a shared receiver sends record sets without a semantic signal
+/// through a topic to an exporter in another pipeline that nacks one
+/// permanently and one transiently, each with a cause.
+/// Guarantees: each Nack returns across the topic to its waiter with reason,
+/// permanence and cause unchanged.
+#[test]
+fn shared_receiver_through_topic_gets_permanent_and_transient_nacks() {
+    run_topic_nacks(true);
+}
+
+/// Scenario: a receiver publishes four record sets without a semantic signal
+/// for routing key `a`, then four for key `b`, through a key-routed balanced
+/// topic consumed by two pipelines. The consumers hold every message until
+/// all eight have arrived, then ack them.
+/// Guarantees: each key's messages reach one consumer in publish order, the
+/// second key goes to the other consumer because the first is at its load
+/// cap, and every Ack returns to the publishing receiver's waiter.
+#[test]
+fn keyed_topic_keeps_signalless_keys_sticky_and_returns_acks() {
+    const PER_KEY: usize = 4;
+    let fixture_id = "keyed-topic";
+    let mut fixture = Fixture::new(fixture_id);
+    let (_broker, topics) = topic_set(TopicOptions::KeyedBalanced {
+        capacity: 16,
+        load_factor_percent: 125,
+    });
+    let consumers: Vec<_> = (0..2)
+        .map(|index| {
+            RunningPipeline::start(
+                &format!("{fixture_id}-consumer-{index}"),
+                index + 1,
+                consumer_pipeline(
+                    SCRIPTED_EXPORTER_URN,
+                    Some(scripted_exporter_config(
+                        fixture_id,
+                        &format!("consumer-{index}"),
+                    )),
+                ),
+                Some(topics.clone()),
+            )
+        })
+        .collect();
+
+    let labels = |key: &str| -> Vec<String> {
+        (0..PER_KEY)
+            .map(|seq| format!("hold-{key}-{seq}"))
+            .collect()
+    };
+    let (labels_a, labels_b) = (labels("a"), labels("b"));
+    let messages: Vec<(&str, Option<&str>)> = labels_a
+        .iter()
+        .map(|label| (label.as_str(), Some("a")))
+        .chain(labels_b.iter().map(|label| (label.as_str(), Some("b"))))
+        .collect();
+    let producer = RunningPipeline::start(
+        &format!("{fixture_id}-producer"),
+        0,
+        producer_pipeline(
+            LOCAL_RECEIVER_URN,
+            receiver_config(fixture_id, &messages),
+            json!({"topic": TOPIC, "routing_key_from_transport_header": ROUTING_KEY_HEADER}),
+        ),
+        Some(topics),
+    );
+
+    let exported = block_on(fixture.exported(2 * PER_KEY));
+    fixture.release_held();
+    let outcomes = block_on(fixture.outcomes(2 * PER_KEY));
+    producer.shutdown();
+    for consumer in consumers {
+        consumer.shutdown();
+    }
+
+    let received: Vec<&Vec<String>> = exported.values().collect();
+    assert!(
+        received.len() == 2
+            && ((received[0] == &labels_a && received[1] == &labels_b)
+                || (received[0] == &labels_b && received[1] == &labels_a)),
+        "each key must stay on one consumer in publish order and the keys \
+         must be spread: {exported:?}"
+    );
+    for label in labels_a.iter().chain(&labels_b) {
+        assert_ack(&outcomes, label);
+    }
 }
 
 /* -------- Tests: receiver drain and shutdown -------- */

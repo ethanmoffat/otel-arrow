@@ -18,7 +18,7 @@ use crate::topic::backend::{PublishFuture, PublishTrackedFuture, SubscriptionBac
 use crate::topic::subscription::{Delivery, RecvDelivery};
 use crate::topic::types::{
     AckFromResult, BroadcastSubscriberId, Envelope, NackFromResult, PublishOutcome, RoutingKey,
-    SubscriberOptions, TopicOptions, TrackedPublishOutcome, TrackedPublishPermit,
+    SubscriberOptions, TopicNack, TopicOptions, TrackedPublishOutcome, TrackedPublishPermit,
     TrackedPublishReceipt, TrackedPublishTracker, TrackedTryPublishOutcome,
 };
 use futures_core::Stream;
@@ -1144,8 +1144,8 @@ impl<T: Send + Sync + 'static> SubscriptionBackend<T> for KeyedBalancedSub<T> {
         self.inner.ack(id)
     }
 
-    fn nack(&self, id: u64, reason: Arc<str>) -> Result<(), Error> {
-        self.inner.nack(id, reason)
+    fn nack(&self, id: u64, nack: TopicNack) -> Result<(), Error> {
+        self.inner.nack(id, nack)
     }
 }
 
@@ -1167,9 +1167,7 @@ impl<T: Send + Sync + 'static> Drop for KeyedBalancedSub<T> {
             if queued.envelope.tracked {
                 let _ = self.state.outcomes.resolve(
                     queued.envelope.id,
-                    TrackedPublishOutcome::Nack {
-                        reason: Arc::clone(&reason),
-                    },
+                    TrackedPublishOutcome::Nack(TopicNack::transient(Arc::clone(&reason))),
                 );
             }
         }
@@ -1297,9 +1295,9 @@ impl<T: Send + Sync + 'static> BroadcastOnlyTopic<T> {
             if !committed {
                 let _ = self.outcomes.resolve(
                     id,
-                    TrackedPublishOutcome::Nack {
-                        reason: Arc::from("broadcast message was overtaken before ring commit"),
-                    },
+                    TrackedPublishOutcome::Nack(TopicNack::transient(
+                        "broadcast message was overtaken before ring commit",
+                    )),
                 );
             }
             return Ok(receipt);
@@ -1699,8 +1697,8 @@ impl<T: Send + Sync + 'static, L: Send + 'static> SubscriptionBackend<T> for Bal
         self.ack_state.send_ack(id)
     }
 
-    fn nack(&self, id: u64, reason: Arc<str>) -> Result<(), Error> {
-        self.ack_state.send_nack(id, reason)
+    fn nack(&self, id: u64, nack: TopicNack) -> Result<(), Error> {
+        self.ack_state.send_nack(id, nack)
     }
 }
 
@@ -1774,8 +1772,8 @@ impl<T: Send + Sync + 'static> SubscriptionBackend<T> for BroadcastSub<T> {
         self.ack_state.send_ack(id)
     }
 
-    fn nack(&self, id: u64, reason: Arc<str>) -> Result<(), Error> {
-        self.ack_state.send_nack(id, reason)
+    fn nack(&self, id: u64, nack: TopicNack) -> Result<(), Error> {
+        self.ack_state.send_nack(id, nack)
     }
 }
 
@@ -1961,7 +1959,7 @@ impl InMemoryDeliveryFinalizer {
         match self {
             Self::Balanced { ack_state } => {
                 if envelope.tracked {
-                    _ = ack_state.send_nack(envelope.id, reason);
+                    _ = ack_state.send_nack(envelope.id, TopicNack::transient(reason));
                 }
             }
             Self::Broadcast {
@@ -1970,7 +1968,7 @@ impl InMemoryDeliveryFinalizer {
                 ack_state,
             } => {
                 if envelope.tracked {
-                    _ = ack_state.send_nack(envelope.id, reason);
+                    _ = ack_state.send_nack(envelope.id, TopicNack::transient(reason));
                 }
                 finish_broadcast_delivery(cursor, *seq);
             }
@@ -1984,7 +1982,7 @@ impl InMemoryDeliveryFinalizer {
                 if envelope.tracked {
                     _ = ack_state.send_nack(
                         envelope.id,
-                        Arc::<str>::from("topic delivery abandoned before forward"),
+                        TopicNack::transient("topic delivery abandoned before forward"),
                     );
                 }
             }
@@ -1996,7 +1994,7 @@ impl InMemoryDeliveryFinalizer {
                 if envelope.tracked {
                     _ = ack_state.send_nack(
                         envelope.id,
-                        Arc::<str>::from("topic delivery abandoned before forward"),
+                        TopicNack::transient("topic delivery abandoned before forward"),
                     );
                 }
                 finish_broadcast_delivery(cursor, *seq);
@@ -2072,13 +2070,7 @@ impl AckState {
         }
     }
 
-    pub(crate) fn send_nack(
-        &self,
-        message_id: u64,
-        reason: impl Into<Arc<str>>,
-    ) -> Result<(), Error> {
-        let reason = reason.into();
-
+    pub(crate) fn send_nack(&self, message_id: u64, nack: TopicNack) -> Result<(), Error> {
         // `all`-mode broadcast: only a subscriber that still requires the message
         // may fail the consensus. A Nack from a subscriber that has already acked
         // (or was never eligible) is a no-op, mirroring the disappearance handling
@@ -2088,7 +2080,7 @@ impl AckState {
         {
             return match self
                 .outcomes
-                .resolve_nack_from(message_id, subscriber_id, reason)
+                .resolve_nack_from(message_id, subscriber_id, nack)
             {
                 NackFromResult::Resolved | NackFromResult::NotRequired => Ok(()),
                 NackFromResult::NotTracked => Err(MessageNotTracked),
@@ -2097,7 +2089,7 @@ impl AckState {
 
         if self
             .outcomes
-            .resolve(message_id, TrackedPublishOutcome::Nack { reason })
+            .resolve(message_id, TrackedPublishOutcome::Nack(nack))
         {
             Ok(())
         } else {

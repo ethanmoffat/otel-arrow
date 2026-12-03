@@ -203,7 +203,7 @@ sequenceDiagram
     TT->>RR: deliver Envelope { id, tracked=true, payload }
     RR->>D: forward PData and subscribe_to(ACKS | NACKS, message_id)
     D-->>RR: Ack or Nack control
-    RR->>TT: subscription.ack(id) / nack(id, reason)
+    RR->>TT: subscription.ack(id) / nack_with(id, TopicNack)
     TT->>TR: resolve first outcome or update all-subscriber consensus
     TR-->>TE: receipt resolves
     TE-->>U: upstream Ack or Nack
@@ -217,6 +217,9 @@ sequenceDiagram
 - `max_in_flight` is enforced before entering the topic runtime.
 - The timeout belongs to the tracked publish contract and is applied after the
   topic accepts the publish.
+- A downstream Nack reaches the upstream node with its reason, permanence and
+  cause (`TopicNack`). Nacks the topic runtime generates itself, such as for a
+  departed consumer, are transient with an unspecified cause.
 - Broadcast `ack_mode: first` resolves on the first subscriber Ack/Nack.
 - Broadcast `ack_mode: all` snapshots eligible subscribers at publish time and
   resolves Ack only after all of them Ack. Any required Nack, or a required

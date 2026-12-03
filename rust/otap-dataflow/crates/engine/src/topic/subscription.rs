@@ -26,7 +26,7 @@ use crate::topic::backend::SubscriptionBackend;
 use crate::topic::topic::InMemoryDeliveryFinalizer;
 #[cfg(test)]
 use crate::topic::topic::InMemoryDeliveryKind;
-use crate::topic::types::{Envelope, RecvItem};
+use crate::topic::types::{Envelope, RecvItem, TopicNack};
 use std::sync::Arc;
 
 /// A subscription handle. Call `recv()` to receive messages.
@@ -213,11 +213,20 @@ impl<T: Send + Sync + 'static> Subscription<T> {
         self.inner.ack(id)
     }
 
-    /// Negatively acknowledge a message.
+    /// Negatively acknowledge a message with a transient Nack.
     ///
     /// Returns `Error::MessageNotTracked` if the message was not published
     /// through the tracked publish path.
     pub fn nack(&self, id: u64, reason: impl Into<Arc<str>>) -> Result<(), Error> {
-        self.inner.nack(id, reason.into())
+        self.nack_with(id, TopicNack::transient(reason))
+    }
+
+    /// Negatively acknowledge a message, returning the Nack's reason,
+    /// permanence and cause to a tracked publisher.
+    ///
+    /// Returns `Error::MessageNotTracked` if the message was not published
+    /// through the tracked publish path.
+    pub fn nack_with(&self, id: u64, nack: TopicNack) -> Result<(), Error> {
+        self.inner.nack(id, nack)
     }
 }
