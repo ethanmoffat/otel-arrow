@@ -44,7 +44,7 @@ Note that commits ported from the prototype fork (`mdrakiburrahman/otel-arrow`) 
 | P1 | Parquet trace and span IDs written as fixed-width values (works around arrow-rs #11261 until Arrow 60) | none yet | 5e732ef9 | 61b0a374 | | |
 | P2 | Parquet exporter external file backends (playground support) | none yet | d1d3d8f5 (part) | ff0602d9 | | |
 | V1 | `durable_buffer` rejects invalid runtime controls and unknown fields | none yet | 554ed4fb (part) | bd4316b3 | | |
-| S1 | Guarded inbox keeps the shutdown deadline when pdata closes | none yet | none (new) | 69749f8f | | |
+| S1 | Guarded inbox keeps the shutdown deadline when pdata closes | none yet | none (new) | 69749f8f, e7a99358 | | |
 
 Q4 stays on this branch until an upstream consumer exists.
 
