@@ -347,6 +347,13 @@ where
         })
     }
 
+    /// Returns whether no control message is queued. A synthetic Shutdown for
+    /// closed pdata is only produced when this holds, so a queued Shutdown is
+    /// latched with its own deadline instead.
+    fn control_queue_is_empty(&self) -> bool {
+        self.control_rx.as_ref().is_some_and(|rx| rx.is_empty())
+    }
+
     /// Returns whether shutdown draining is allowed to pull `pdata` from the
     /// bounded input channel.
     ///
@@ -414,7 +421,7 @@ where
             // below returns it with its own deadline once draining completes.
             if !accept_pdata
                 && self.shutting_down_deadline.is_none()
-                && self.control_rx.as_ref().is_some_and(|rx| rx.is_empty())
+                && self.control_queue_is_empty()
                 && self
                     .pdata_rx
                     .as_ref()
@@ -606,8 +613,11 @@ where
                     .try_recv()
                 {
                     Ok(pdata) => return Ok(self.pdata_message(pdata)),
-                    Err(RecvError::Closed) => return Ok(self.closed_pdata_shutdown()),
-                    Err(RecvError::Empty) => {}
+                    Err(RecvError::Closed) if self.control_queue_is_empty() => {
+                        return Ok(self.closed_pdata_shutdown());
+                    }
+                    // A queued control message, possibly a Shutdown, is read below.
+                    Err(RecvError::Closed | RecvError::Empty) => {}
                 }
             }
 
@@ -655,6 +665,8 @@ where
                     pdata = self.pdata_rx.as_mut().expect("pdata_rx must exist").recv() => {
                         match pdata {
                             Ok(pdata) => return Ok(self.pdata_message(pdata)),
+                            // Loop to read a queued control message, possibly a Shutdown.
+                            Err(RecvError::Closed) if !self.control_queue_is_empty() => continue,
                             Err(RecvError::Closed) => return Ok(self.closed_pdata_shutdown()),
                             Err(e) => return Err(e),
                         }

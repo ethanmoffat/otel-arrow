@@ -8,7 +8,7 @@ change_type: bug_fix
 component: engine
 
 # A brief description of the change.  Surround your text with quotes ("") if it needs to start with a backtick (`).
-note: Exporters and processors that pause intake under backpressure now get the configured shutdown deadline instead of 1s once their input closes.
+note: Exporters and processors now get the configured shutdown deadline instead of 1s when their input closes while a shutdown is pending.
 
 # Mandatory: One or more tracking issues related to the change. You can use the PR number here if no issue exists.
 issues: []
@@ -18,4 +18,4 @@ issues: []
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext: Previously such a node could be told to stop within 1s, cutting short the drain of in-flight work.
+subtext: Previously a node that paused intake under backpressure, or had just handled a burst of control messages, could be told to stop within 1s, cutting short the drain of in-flight work.

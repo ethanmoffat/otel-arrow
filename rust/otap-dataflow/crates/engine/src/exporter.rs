@@ -1370,13 +1370,16 @@ mod tests {
 
     /// Helper that creates the shared exporter inbox, which runs the same
     /// receive core directly over `SharedReceiver` channels.
-    fn make_shared_exporter_chan() -> (
+    fn make_shared_exporter_chan(
+        capacity: usize,
+    ) -> (
         tokio::sync::mpsc::Sender<NodeControlMsg<String>>,
         tokio::sync::mpsc::Sender<String>,
         shared::ExporterInbox<String>,
     ) {
-        let (control_tx, control_rx) = tokio::sync::mpsc::channel::<NodeControlMsg<String>>(10);
-        let (pdata_tx, pdata_rx) = tokio::sync::mpsc::channel::<String>(10);
+        let (control_tx, control_rx) =
+            tokio::sync::mpsc::channel::<NodeControlMsg<String>>(capacity);
+        let (pdata_tx, pdata_rx) = tokio::sync::mpsc::channel::<String>(capacity);
         (
             control_tx,
             pdata_tx,
@@ -1389,37 +1392,65 @@ mod tests {
         )
     }
 
-    /// Calls `recv_when(false)` on any inbox flavor built on the shared
-    /// receive core.
-    trait GuardedRecv {
-        async fn recv_guarded(&mut self) -> Result<Message<String>, RecvError>;
+    /// Calls `recv_when` on any inbox flavor built on the shared receive core.
+    trait InboxRecv {
+        async fn recv_admission(
+            &mut self,
+            accept_pdata: bool,
+        ) -> Result<Message<String>, RecvError>;
     }
 
-    impl GuardedRecv for ExporterInbox<String> {
-        async fn recv_guarded(&mut self) -> Result<Message<String>, RecvError> {
-            self.recv_when(false).await
+    impl InboxRecv for ExporterInbox<String> {
+        async fn recv_admission(
+            &mut self,
+            accept_pdata: bool,
+        ) -> Result<Message<String>, RecvError> {
+            self.recv_when(accept_pdata).await
         }
     }
 
-    impl GuardedRecv for shared::ExporterInbox<String> {
-        async fn recv_guarded(&mut self) -> Result<Message<String>, RecvError> {
-            self.recv_when(false).await
+    impl InboxRecv for shared::ExporterInbox<String> {
+        async fn recv_admission(
+            &mut self,
+            accept_pdata: bool,
+        ) -> Result<Message<String>, RecvError> {
+            self.recv_when(accept_pdata).await
         }
     }
 
-    impl GuardedRecv for ProcessorInbox<String> {
-        async fn recv_guarded(&mut self) -> Result<Message<String>, RecvError> {
-            self.recv_when(false).await
+    impl InboxRecv for ProcessorInbox<String> {
+        async fn recv_admission(
+            &mut self,
+            accept_pdata: bool,
+        ) -> Result<Message<String>, RecvError> {
+            self.recv_when(accept_pdata).await
         }
     }
 
     // The timeout only guards against a hang; every call below returns
     // without waiting.
-    async fn recv_guarded(inbox: &mut impl GuardedRecv) -> Message<String> {
-        tokio::time::timeout(Duration::from_secs(5), inbox.recv_guarded())
+    async fn finish_recv(
+        recv: impl Future<Output = Result<Message<String>, RecvError>>,
+    ) -> Message<String> {
+        tokio::time::timeout(Duration::from_secs(5), recv)
             .await
-            .expect("recv_when(false) must not block")
-            .expect("recv_when(false) must return a message")
+            .expect("recv_when must not block")
+            .expect("recv_when must return a message")
+    }
+
+    async fn recv_guarded(inbox: &mut impl InboxRecv) -> Message<String> {
+        finish_recv(inbox.recv_admission(false)).await
+    }
+
+    /// Receives 32 queued TimerTicks with pdata admission open, which reaches
+    /// the inbox's control burst limit.
+    async fn drain_control_burst(inbox: &mut impl InboxRecv) {
+        for _ in 0..32 {
+            assert!(matches!(
+                finish_recv(inbox.recv_admission(true)).await,
+                Message::Control(NodeControlMsg::TimerTick {})
+            ));
+        }
     }
 
     fn assert_shutdown(msg: Message<String>, deadline: Instant, reason: &str) {
@@ -1470,7 +1501,7 @@ mod tests {
         drop(pdata_tx);
         assert_shutdown(recv_guarded(&mut local).await, deadline, reason);
 
-        let (control_tx, pdata_tx, mut shared_inbox) = make_shared_exporter_chan();
+        let (control_tx, pdata_tx, mut shared_inbox) = make_shared_exporter_chan(10);
         control_tx
             .send(shutdown_msg(deadline, reason))
             .await
@@ -1520,7 +1551,7 @@ mod tests {
         drop(pdata_tx);
         assert_shutdown(recv_guarded(&mut local).await, deadline, reason);
 
-        let (control_tx, pdata_tx, mut shared_inbox) = make_shared_exporter_chan();
+        let (control_tx, pdata_tx, mut shared_inbox) = make_shared_exporter_chan(10);
         control_tx
             .send(shutdown_msg(deadline, reason))
             .await
@@ -1535,5 +1566,136 @@ mod tests {
             .unwrap();
         drop(pdata_tx);
         assert_shutdown(recv_guarded(&mut processor).await, deadline, reason);
+    }
+
+    /// Scenario: pdata admission is open and the inbox has just delivered 32
+    /// consecutive control messages, the fairness burst limit. A Shutdown with
+    /// a one-hour deadline is then queued and the pdata channel closes while
+    /// empty, before `recv_when(true)` is called. Covered for the local
+    /// exporter, shared exporter and processor inboxes.
+    /// Guarantees: `recv_when(true)` reads and latches the queued Shutdown and
+    /// returns it with its own deadline and reason, instead of the synthetic
+    /// one-second Shutdown from the burst limit's pdata probe.
+    #[tokio::test]
+    async fn test_recv_when_true_reads_queued_shutdown_after_control_burst() {
+        let deadline = Instant::now() + Duration::from_secs(3600);
+        let reason = "queued after control burst";
+
+        let (control_tx, pdata_tx, mut local) = make_chan_with_capacity(64);
+        for _ in 0..32 {
+            control_tx
+                .send_async(NodeControlMsg::TimerTick {})
+                .await
+                .unwrap();
+        }
+        drain_control_burst(&mut local).await;
+        control_tx
+            .send_async(shutdown_msg(deadline, reason))
+            .await
+            .unwrap();
+        drop(pdata_tx);
+        assert_shutdown(
+            finish_recv(local.recv_admission(true)).await,
+            deadline,
+            reason,
+        );
+
+        let (control_tx, pdata_tx, mut shared_inbox) = make_shared_exporter_chan(64);
+        for _ in 0..32 {
+            control_tx.send(NodeControlMsg::TimerTick {}).await.unwrap();
+        }
+        drain_control_burst(&mut shared_inbox).await;
+        control_tx
+            .send(shutdown_msg(deadline, reason))
+            .await
+            .unwrap();
+        drop(pdata_tx);
+        assert_shutdown(
+            finish_recv(shared_inbox.recv_admission(true)).await,
+            deadline,
+            reason,
+        );
+
+        let (control_tx, pdata_tx, mut processor) = make_processor_chan_with_capacity(64);
+        for _ in 0..32 {
+            control_tx
+                .send_async(NodeControlMsg::TimerTick {})
+                .await
+                .unwrap();
+        }
+        drain_control_burst(&mut processor).await;
+        control_tx
+            .send_async(shutdown_msg(deadline, reason))
+            .await
+            .unwrap();
+        drop(pdata_tx);
+        assert_shutdown(
+            finish_recv(processor.recv_admission(true)).await,
+            deadline,
+            reason,
+        );
+    }
+
+    /// Scenario: pdata admission is open, the inbox has reached the control
+    /// burst limit, and a `recv_when(true)` call is already waiting on an
+    /// open, empty pdata channel. A Shutdown with a one-hour deadline is then
+    /// queued and the pdata channel closes before the waiting call is polled
+    /// again. Covered for the local exporter, shared exporter and processor
+    /// inboxes.
+    /// Guarantees: the waiting call reads and latches the queued Shutdown and
+    /// returns it with its own deadline and reason, instead of the synthetic
+    /// one-second Shutdown from the pdata-first wait seeing closed pdata.
+    #[tokio::test]
+    async fn test_waiting_recv_when_true_reads_queued_shutdown_after_control_burst() {
+        let deadline = Instant::now() + Duration::from_secs(3600);
+        let reason = "queued while waiting";
+
+        let (control_tx, pdata_tx, mut local) = make_chan_with_capacity(64);
+        for _ in 0..32 {
+            control_tx
+                .send_async(NodeControlMsg::TimerTick {})
+                .await
+                .unwrap();
+        }
+        drain_control_burst(&mut local).await;
+        let mut recv = std::pin::pin!(local.recv_admission(true));
+        assert!(futures::poll!(recv.as_mut()).is_pending());
+        control_tx
+            .send_async(shutdown_msg(deadline, reason))
+            .await
+            .unwrap();
+        drop(pdata_tx);
+        assert_shutdown(finish_recv(recv).await, deadline, reason);
+
+        let (control_tx, pdata_tx, mut shared_inbox) = make_shared_exporter_chan(64);
+        for _ in 0..32 {
+            control_tx.send(NodeControlMsg::TimerTick {}).await.unwrap();
+        }
+        drain_control_burst(&mut shared_inbox).await;
+        let mut recv = std::pin::pin!(shared_inbox.recv_admission(true));
+        assert!(futures::poll!(recv.as_mut()).is_pending());
+        control_tx
+            .send(shutdown_msg(deadline, reason))
+            .await
+            .unwrap();
+        drop(pdata_tx);
+        assert_shutdown(finish_recv(recv).await, deadline, reason);
+
+        let (control_tx, pdata_tx, mut processor) = make_processor_chan_with_capacity(64);
+        for _ in 0..32 {
+            control_tx
+                .send_async(NodeControlMsg::TimerTick {})
+                .await
+                .unwrap();
+        }
+        drain_control_burst(&mut processor).await;
+        let mut recv = std::pin::pin!(processor.recv_admission(true));
+        assert!(futures::poll!(recv.as_mut()).is_pending());
+        control_tx
+            .send_async(shutdown_msg(deadline, reason))
+            .await
+            .unwrap();
+        drop(pdata_tx);
+        assert_shutdown(finish_recv(recv).await, deadline, reason);
     }
 }

@@ -1035,7 +1035,7 @@ mod tests {
     }
 
     /// Scenario: A split input is the first buffered input drained with ready auth and an engine clock ahead of paused Tokio time, with upstream open or closed and either a short or long shutdown grace period.
-    /// Guarantees: The first input shares one publication budget, honors an earlier delivered shutdown deadline (including channel closure), is retryably NACKed on expiry, and starts no further packets.
+    /// Guarantees: Whether upstream stays open or has closed, the queued shutdown keeps its own deadline: both packets start, share one publication budget that ends at the earlier of the publisher timeout and that deadline, the input is retryably NACKed at the budget, and no packet starts after it.
     #[tokio::test(start_paused = true)]
     async fn shutdown_bounds_first_buffered_split_publication() {
         for upstream_open in [true, false] {
@@ -1097,30 +1097,21 @@ mod tests {
                 .await
                 .expect("the first input should start a publication");
             let first_started_at = tokio::time::Instant::now();
-            if upstream_open {
-                requests
-                    .next()
-                    .await
-                    .expect("a second publication should start");
-                if preliminary_input {
-                    expect_ack(&mut completions).await;
-                }
+            requests
+                .next()
+                .await
+                .expect("a second publication should start");
+            if preliminary_input {
+                expect_ack(&mut completions).await;
             }
             let nack = expect_nack(&mut completions).await;
             assert!(!nack.permanent, "deadline expiry should allow retry");
             let budget_deadline = first_started_at + publisher_timeout.min(grace_period);
-            if upstream_open {
-                assert_eq!(
-                    tokio::time::Instant::now(),
-                    budget_deadline,
-                    "the split packet should be cancelled at the shared input or delivered shutdown deadline"
-                );
-            } else {
-                assert!(
-                    tokio::time::Instant::now() <= budget_deadline,
-                    "channel closure may deliver an earlier shutdown, but must not extend publication"
-                );
-            }
+            assert_eq!(
+                tokio::time::Instant::now(),
+                budget_deadline,
+                "the split packet should be cancelled at the shared input or delivered shutdown deadline"
+            );
             drop(pdata_tx);
         };
 
@@ -1145,15 +1136,8 @@ mod tests {
             })
             .await
         };
-        if upstream_open {
-            assert_eq!(terminal.deadline(), deadline);
-            assert_metric(terminal.metrics(), "success", "messages", 1);
-        } else {
-            assert!(
-                terminal.deadline() <= deadline,
-                "the exporter must honor the earlier shutdown delivered for channel closure"
-            );
-        }
+        assert_eq!(terminal.deadline(), deadline);
+        assert_metric(terminal.metrics(), "success", "messages", 1);
         assert_metric(terminal.metrics(), "failure", "messages", 1);
         assert!(
             requests.next().await.is_none(),
