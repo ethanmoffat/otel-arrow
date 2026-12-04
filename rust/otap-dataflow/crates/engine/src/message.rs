@@ -410,7 +410,11 @@ where
             // channel eagerly so we don't block forever on control-only select.
             // We only probe when the buffer is empty -- try_recv on an empty
             // channel distinguishes Closed from Empty without consuming data.
+            // A latched or queued Shutdown takes precedence: the drain branch
+            // below returns it with its own deadline once draining completes.
             if !accept_pdata
+                && self.shutting_down_deadline.is_none()
+                && self.control_rx.as_ref().is_some_and(|rx| rx.is_empty())
                 && self
                     .pdata_rx
                     .as_ref()

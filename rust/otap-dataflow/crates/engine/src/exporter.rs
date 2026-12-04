@@ -1367,4 +1367,173 @@ mod tests {
             Message::Control(NodeControlMsg::Shutdown { .. })
         ));
     }
+
+    /// Helper that creates the shared exporter inbox, which runs the same
+    /// receive core directly over `SharedReceiver` channels.
+    fn make_shared_exporter_chan() -> (
+        tokio::sync::mpsc::Sender<NodeControlMsg<String>>,
+        tokio::sync::mpsc::Sender<String>,
+        shared::ExporterInbox<String>,
+    ) {
+        let (control_tx, control_rx) = tokio::sync::mpsc::channel::<NodeControlMsg<String>>(10);
+        let (pdata_tx, pdata_rx) = tokio::sync::mpsc::channel::<String>(10);
+        (
+            control_tx,
+            pdata_tx,
+            shared::ExporterInbox::new(
+                SharedReceiver::mpsc(control_rx),
+                SharedReceiver::mpsc(pdata_rx),
+                0,
+                Interests::empty(),
+            ),
+        )
+    }
+
+    /// Calls `recv_when(false)` on any inbox flavor built on the shared
+    /// receive core.
+    trait GuardedRecv {
+        async fn recv_guarded(&mut self) -> Result<Message<String>, RecvError>;
+    }
+
+    impl GuardedRecv for ExporterInbox<String> {
+        async fn recv_guarded(&mut self) -> Result<Message<String>, RecvError> {
+            self.recv_when(false).await
+        }
+    }
+
+    impl GuardedRecv for shared::ExporterInbox<String> {
+        async fn recv_guarded(&mut self) -> Result<Message<String>, RecvError> {
+            self.recv_when(false).await
+        }
+    }
+
+    impl GuardedRecv for ProcessorInbox<String> {
+        async fn recv_guarded(&mut self) -> Result<Message<String>, RecvError> {
+            self.recv_when(false).await
+        }
+    }
+
+    // The timeout only guards against a hang; every call below returns
+    // without waiting.
+    async fn recv_guarded(inbox: &mut impl GuardedRecv) -> Message<String> {
+        tokio::time::timeout(Duration::from_secs(5), inbox.recv_guarded())
+            .await
+            .expect("recv_when(false) must not block")
+            .expect("recv_when(false) must return a message")
+    }
+
+    fn assert_shutdown(msg: Message<String>, deadline: Instant, reason: &str) {
+        match msg {
+            Message::Control(NodeControlMsg::Shutdown {
+                deadline: observed_deadline,
+                reason: observed_reason,
+            }) => {
+                assert_eq!(observed_deadline, deadline);
+                assert_eq!(observed_reason, reason);
+            }
+            other => panic!("expected Shutdown, got {other:?}"),
+        }
+    }
+
+    fn shutdown_msg(deadline: Instant, reason: &str) -> NodeControlMsg<String> {
+        NodeControlMsg::Shutdown {
+            deadline,
+            reason: reason.to_owned(),
+        }
+    }
+
+    /// Scenario: a Shutdown with a one-hour deadline is latched by
+    /// `recv_when(false)` while pdata is still open, and the pdata channel then
+    /// closes while empty. Covered for the local exporter, shared exporter and
+    /// processor inboxes.
+    /// Guarantees: the next `recv_when(false)` returns the latched Shutdown
+    /// with its original deadline and reason, instead of a synthetic Shutdown
+    /// with a one-second deadline.
+    #[tokio::test]
+    async fn test_recv_when_false_keeps_latched_shutdown_when_pdata_closes() {
+        let deadline = Instant::now() + Duration::from_secs(3600);
+        let reason = "latched shutdown";
+
+        let (control_tx, pdata_tx, mut local) = make_chan();
+        control_tx
+            .send_async(shutdown_msg(deadline, reason))
+            .await
+            .unwrap();
+        control_tx
+            .send_async(NodeControlMsg::TimerTick {})
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_guarded(&mut local).await,
+            Message::Control(NodeControlMsg::TimerTick {})
+        ));
+        drop(pdata_tx);
+        assert_shutdown(recv_guarded(&mut local).await, deadline, reason);
+
+        let (control_tx, pdata_tx, mut shared_inbox) = make_shared_exporter_chan();
+        control_tx
+            .send(shutdown_msg(deadline, reason))
+            .await
+            .unwrap();
+        control_tx.send(NodeControlMsg::TimerTick {}).await.unwrap();
+        assert!(matches!(
+            recv_guarded(&mut shared_inbox).await,
+            Message::Control(NodeControlMsg::TimerTick {})
+        ));
+        drop(pdata_tx);
+        assert_shutdown(recv_guarded(&mut shared_inbox).await, deadline, reason);
+
+        let (control_tx, pdata_tx, mut processor) = make_processor_chan();
+        control_tx
+            .send_async(shutdown_msg(deadline, reason))
+            .await
+            .unwrap();
+        control_tx
+            .send_async(NodeControlMsg::TimerTick {})
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_guarded(&mut processor).await,
+            Message::Control(NodeControlMsg::TimerTick {})
+        ));
+        drop(pdata_tx);
+        assert_shutdown(recv_guarded(&mut processor).await, deadline, reason);
+    }
+
+    /// Scenario: a Shutdown with a one-hour deadline is queued on the control
+    /// channel but not yet received, and the pdata channel is already closed
+    /// and empty. Covered for the local exporter, shared exporter and
+    /// processor inboxes.
+    /// Guarantees: `recv_when(false)` reads the queued Shutdown and returns it
+    /// with its own deadline and reason, instead of discarding it in favor of
+    /// a synthetic one-second Shutdown.
+    #[tokio::test]
+    async fn test_recv_when_false_reads_queued_shutdown_when_pdata_closed() {
+        let deadline = Instant::now() + Duration::from_secs(3600);
+        let reason = "queued shutdown";
+
+        let (control_tx, pdata_tx, mut local) = make_chan();
+        control_tx
+            .send_async(shutdown_msg(deadline, reason))
+            .await
+            .unwrap();
+        drop(pdata_tx);
+        assert_shutdown(recv_guarded(&mut local).await, deadline, reason);
+
+        let (control_tx, pdata_tx, mut shared_inbox) = make_shared_exporter_chan();
+        control_tx
+            .send(shutdown_msg(deadline, reason))
+            .await
+            .unwrap();
+        drop(pdata_tx);
+        assert_shutdown(recv_guarded(&mut shared_inbox).await, deadline, reason);
+
+        let (control_tx, pdata_tx, mut processor) = make_processor_chan();
+        control_tx
+            .send_async(shutdown_msg(deadline, reason))
+            .await
+            .unwrap();
+        drop(pdata_tx);
+        assert_shutdown(recv_guarded(&mut processor).await, deadline, reason);
+    }
 }
