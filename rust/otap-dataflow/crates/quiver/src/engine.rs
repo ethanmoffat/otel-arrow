@@ -352,6 +352,8 @@ impl QuiverEngineBuilder {
 
     /// Builds the engine asynchronously, returning an `Arc<QuiverEngine>`.
     ///
+    /// Uses the same worker and cancellation semantics as [`QuiverEngine::open`].
+    ///
     /// # Errors
     ///
     /// Returns an error if configuration validation fails or if the WAL
@@ -365,6 +367,7 @@ impl QuiverEngineBuilder {
             budget,
             self.wal_item_counter,
             self.wal_byte_counter,
+            |_| {},
         )
         .await
     }
@@ -409,11 +412,15 @@ impl QuiverEngine {
     ///
     /// Returns an error if configuration validation fails or if the WAL
     /// cannot be initialized.
+    ///
+    /// Recovery runs on a blocking worker so other tasks on a current-thread
+    /// runtime can progress. Dropping this future does not interrupt recovery:
+    /// the worker retains the directory claim until recovery and cleanup finish.
     pub async fn open(
         config: QuiverConfig,
         budget: Arc<crate::budget::DiskBudget>,
     ) -> Result<Arc<Self>> {
-        Self::open_with_wal_counters(config, budget, None, None).await
+        Self::open_with_wal_counters(config, budget, None, None, |_| {}).await
     }
 
     async fn open_with_wal_counters(
@@ -421,6 +428,42 @@ impl QuiverEngine {
         budget: Arc<crate::budget::DiskBudget>,
         wal_item_counter: Option<WalItemCounter>,
         wal_byte_counter: Option<WalByteCounter>,
+        before_scan: impl FnOnce(&Arc<DataDirOwnership>) + Send + 'static,
+    ) -> Result<Arc<Self>> {
+        let runtime = tokio::runtime::Handle::current();
+        let dispatcher = tracing::dispatcher::get_default(Clone::clone);
+        let span = tracing::Span::current();
+        let data_dir = config.data_dir.clone();
+        // Keep the entire open operation on the worker, including the claim,
+        // WAL replay, and error/drop paths. A cancelled waiter must not release
+        // ownership while detached recovery still mutates the spool.
+        tokio::task::spawn_blocking(move || {
+            tracing::dispatcher::with_default(&dispatcher, || {
+                let _span = span.enter();
+                otel_info!(
+                    "quiver.recovery.start",
+                    execution = "blocking_worker",
+                    message = "starting recovery off the pipeline thread",
+                );
+                runtime.block_on(Self::recover(
+                    config,
+                    budget,
+                    wal_item_counter,
+                    wal_byte_counter,
+                    before_scan,
+                ))
+            })
+        })
+        .await
+        .map_err(|error| SegmentError::io(data_dir, std::io::Error::other(error)))?
+    }
+
+    async fn recover(
+        config: QuiverConfig,
+        budget: Arc<crate::budget::DiskBudget>,
+        wal_item_counter: Option<WalItemCounter>,
+        wal_byte_counter: Option<WalByteCounter>,
+        before_scan: impl FnOnce(&Arc<DataDirOwnership>),
     ) -> Result<Arc<Self>> {
         config.validate()?;
 
@@ -551,6 +594,7 @@ impl QuiverEngine {
 
         // Scan for existing segments from previous runs. Expired segments are
         // validated and accounted for before deletion, but are not registered.
+        before_scan(&ownership);
         let mut next_segment_seq = 0u64;
         let mut deleted_during_scan = Vec::new();
         let mut startup_expired = RetentionLossCounts::default();
@@ -2799,6 +2843,148 @@ mod tests {
     /// Creates a large test budget (1 GB) for tests that don't specifically test budget limits.
     fn test_budget() -> Arc<DiskBudget> {
         Arc::new(DiskBudget::unlimited())
+    }
+
+    struct ReleaseRecovery(std::sync::mpsc::Sender<()>);
+
+    impl Drop for ReleaseRecovery {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    fn recovery_gate() -> (
+        impl FnOnce(&Arc<DataDirOwnership>) + Send + 'static,
+        tokio::sync::oneshot::Receiver<std::sync::Weak<DataDirOwnership>>,
+        ReleaseRecovery,
+    ) {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        (
+            move |ownership| {
+                started_tx
+                    .send(Arc::downgrade(ownership))
+                    .expect("recovery waiter");
+                release_rx
+                    .recv_timeout(Duration::from_secs(60))
+                    .expect("release recovery before test deadline");
+            },
+            started_rx,
+            ReleaseRecovery(release_tx),
+        )
+    }
+
+    /// Scenario: segment recovery is held while a single-thread runtime services another I/O task.
+    /// Guarantees: I/O progresses, open stays pending, and ingest starts only after persisted recovery.
+    #[tokio::test(flavor = "current_thread")]
+    async fn recovery_worker_keeps_runtime_responsive_and_gates_ingest() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempdir().expect("tempdir");
+        let config = QuiverConfig::default().with_data_dir(dir.path());
+        let seeded = QuiverEngine::open(config.clone(), test_budget())
+            .await
+            .expect("seed engine");
+        seeded
+            .ingest(&DummyBundle::with_rows(3))
+            .await
+            .expect("persist seed");
+        seeded.shutdown().await.expect("finalize seed");
+        drop(seeded);
+
+        let (gate, started, release) = recovery_gate();
+        let opening = tokio::spawn(QuiverEngine::open_with_wal_counters(
+            config,
+            test_budget(),
+            None,
+            None,
+            gate,
+        ));
+        let _ownership = tokio::time::timeout(Duration::from_secs(30), started)
+            .await
+            .expect("recovery starts")
+            .expect("recovery claim");
+        assert!(!opening.is_finished(), "open must await the blocked scan");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("probe listener");
+        let address = listener.local_addr().expect("probe address");
+        let server = async {
+            let (mut stream, _) = listener.accept().await.expect("accept probe");
+            stream.write_all(b"snapshot").await.expect("probe response");
+        };
+        let client = async {
+            let mut stream = tokio::net::TcpStream::connect(address)
+                .await
+                .expect("connect probe");
+            let mut response = [0; 8];
+            let _ = stream.read_exact(&mut response).await.expect("read probe");
+            assert_eq!(&response, b"snapshot");
+        };
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .expect("same-runtime I/O completes while recovery is blocked");
+        assert!(!opening.is_finished(), "I/O must not release recovery");
+        drop(release);
+        let engine = tokio::time::timeout(Duration::from_secs(30), opening)
+            .await
+            .expect("recovery finishes")
+            .expect("worker task")
+            .expect("recovered engine");
+        assert_eq!(engine.segment_store().segment_count(), 1);
+        engine
+            .ingest(&DummyBundle::with_rows(2))
+            .await
+            .expect("ingest after recovery");
+        engine.shutdown().await.expect("shutdown recovered engine");
+        assert_eq!(engine.segment_store().segment_count(), 2);
+    }
+
+    /// Scenario: the open waiter is cancelled while the recovery worker holds the directory claim.
+    /// Guarantees: another opener is refused until worker cleanup releases ownership, then can recover.
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_recovery_waiter_does_not_release_worker_ownership() {
+        let dir = tempdir().expect("tempdir");
+        let config = QuiverConfig::default().with_data_dir(dir.path());
+        let (gate, started, release) = recovery_gate();
+        let opening = tokio::spawn(QuiverEngine::open_with_wal_counters(
+            config.clone(),
+            test_budget(),
+            None,
+            None,
+            gate,
+        ));
+        let ownership = tokio::time::timeout(Duration::from_secs(30), started)
+            .await
+            .expect("recovery starts")
+            .expect("recovery claim");
+        opening.abort();
+        assert!(opening.await.expect_err("waiter cancelled").is_cancelled());
+        assert!(
+            ownership.upgrade().is_some(),
+            "worker must retain its claim"
+        );
+        let refused = QuiverEngine::open(config.clone(), test_budget())
+            .await
+            .expect_err("worker still owns the directory");
+        assert!(matches!(refused, QuiverError::DataDirOwned { .. }));
+        drop(release);
+
+        // Observe the actual worker-owned claim disappearing, not an assumed delay.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while ownership.strong_count() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("detached recovery completes and releases its claim");
+        let recovered = QuiverEngine::open(config, test_budget())
+            .await
+            .expect("claim after worker cleanup");
+        recovered.shutdown().await.expect("shutdown");
     }
 
     async fn flush_wal_for_replay(engine: &QuiverEngine) {

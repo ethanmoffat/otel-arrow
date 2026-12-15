@@ -988,6 +988,20 @@ This ensures zero data loss across restarts.
 
 #### Startup / Recovery
 
+`QuiverEngine::open` and the builder await a blocking recovery worker. Directory
+claiming, WAL initialization/rotation, segment scans, progress restoration,
+retention, WAL decoding/replay, and their error cleanup run off the pipeline
+thread. Other nodes and catalog I/O on the same single-thread runtime can make
+progress, but no engine is returned for ingestion until recovery finishes.
+
+Cancelling the waiting future does not cancel an already-running blocking
+worker. The worker keeps the directory claim and WAL handles through recovery
+and cleanup; only then can another opener acquire the directory. Existing
+ownership/fencing checks and recovery order still apply. Embedders must keep the
+Tokio runtime alive until blocking work drains; runtime shutdown can wait for
+filesystem recovery to finish. Each opening engine occupies one blocking worker
+and its async filesystem calls also use Tokio's blocking pool.
+
 Two-phase initialization handles the gap between recovery and active operation:
 
 1. **Load phase**: Quiver scans for `quiver.sub.*` progress files. Subscribers
