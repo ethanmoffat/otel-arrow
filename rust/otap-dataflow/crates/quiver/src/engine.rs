@@ -2973,17 +2973,21 @@ mod tests {
         assert!(matches!(refused, QuiverError::DataDirOwned { .. }));
         drop(release);
 
-        // Observe the actual worker-owned claim disappearing, not an assumed delay.
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while ownership.strong_count() != 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+        // The claim is released in `DataDirOwnership::drop`, after the strong
+        // count reaches zero, so retry the open itself until it succeeds.
+        let recovered = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                match QuiverEngine::open(config.clone(), test_budget()).await {
+                    Err(QuiverError::DataDirOwned { .. }) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    other => break other,
+                }
             }
         })
         .await
-        .expect("detached recovery completes and releases its claim");
-        let recovered = QuiverEngine::open(config, test_budget())
-            .await
-            .expect("claim after worker cleanup");
+        .expect("detached recovery completes and releases its claim")
+        .expect("claim after worker cleanup");
         recovered.shutdown().await.expect("shutdown");
     }
 
