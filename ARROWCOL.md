@@ -45,6 +45,7 @@ Note that commits ported from the prototype fork (`mdrakiburrahman/otel-arrow`) 
 | P2 | Parquet exporter external file backends (playground support) | none yet | d1d3d8f5 (part) | ff0602d9 | | |
 | V1 | `durable_buffer` rejects invalid runtime controls and unknown fields | none yet | 554ed4fb (part) | bd4316b3 | | |
 | S1 | Guarded inbox keeps the shutdown deadline when pdata closes | none yet | none (new) | 69749f8f, e7a99358 | | |
+| Q8 | Quiver startup recovery runs off the pipeline thread | Upstream-24 | none (new) | 565ae50d | | |
 
 Q4 stays on this branch until an upstream consumer exists.
 
