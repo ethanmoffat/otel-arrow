@@ -442,6 +442,7 @@ impl QuiverEngine {
                 let _span = span.enter();
                 otel_info!(
                     "quiver.recovery.start",
+                    path = %config.data_dir.display(),
                     execution = "blocking_worker",
                     message = "starting recovery off the pipeline thread",
                 );
@@ -484,6 +485,7 @@ impl QuiverEngine {
             );
             otel_error!(
                 "quiver.engine.init",
+                path = %config.data_dir.display(),
                 budget_cap = budget.hard_cap(),
                 segment_size,
                 min_budget,
@@ -562,6 +564,7 @@ impl QuiverEngine {
         .map_err(|e| {
             otel_error!(
                 "quiver.engine.init",
+                path = %config.data_dir.display(),
                 error = %e,
                 error_type = "io",
                 reason = "wal_init_failed",
@@ -574,6 +577,7 @@ impl QuiverEngine {
         wal_writer.rotate_on_claim().await.map_err(|e| {
             otel_error!(
                 "quiver.engine.init",
+                path = %config.data_dir.display(),
                 error = %e,
                 error_type = "io",
                 reason = "wal_rotate_failed",
@@ -608,6 +612,7 @@ impl QuiverEngine {
                 if !scan_result.found.is_empty() {
                     otel_info!(
                         "quiver.segment.scan",
+                        path = %config.data_dir.display(),
                         segment_count = scan_result.found.len(),
                         next_segment_seq,
                         message = "recovered segments from previous run",
@@ -616,6 +621,7 @@ impl QuiverEngine {
                 if !scan_result.deleted.is_empty() {
                     otel_info!(
                         "quiver.segment.scan",
+                        path = %config.data_dir.display(),
                         deleted_count = scan_result.deleted.len(),
                         next_segment_seq,
                     );
@@ -629,6 +635,7 @@ impl QuiverEngine {
             Err(e) => {
                 otel_error!(
                     "quiver.segment.scan",
+                    path = %config.data_dir.display(),
                     error = %e,
                     error_type = "io",
                     message = "continuing with empty store, previously finalized data may be inaccessible",
@@ -642,6 +649,7 @@ impl QuiverEngine {
             SubscriberRegistry::open(registry_config, segment_store.clone()).map_err(|e| {
                 otel_error!(
                     "quiver.engine.init",
+                    path = %config.data_dir.display(),
                     error = %e,
                     error_type = "io",
                     reason = "registry_open_failed",
@@ -731,7 +739,11 @@ impl QuiverEngine {
             .replay_wal(wal_item_counter.as_ref(), wal_byte_counter.as_ref())
             .await?;
         if replayed > 0 {
-            otel_info!("quiver.wal.replay", replayed,);
+            otel_info!(
+                "quiver.wal.replay",
+                path = %engine.config.data_dir.display(),
+                replayed,
+            );
         }
 
         Ok(engine)
