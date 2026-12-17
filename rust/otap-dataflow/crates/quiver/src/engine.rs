@@ -2268,10 +2268,16 @@ impl QuiverEngine {
             return;
         }
         let ownership = self.ownership.clone();
+        let dispatcher = tracing::dispatcher::get_default(Clone::clone);
         // spawn_blocking: the heartbeat reads the marker, then writes, fsyncs,
         // and renames a new one.
-        // The outcome is logged by the heartbeat itself.
-        if let Err(e) = tokio::task::spawn_blocking(move || ownership.heartbeat(now)).await {
+        // The outcome is logged by the heartbeat itself, through the caller's
+        // subscriber.
+        if let Err(e) = tokio::task::spawn_blocking(move || {
+            tracing::dispatcher::with_default(&dispatcher, || ownership.heartbeat(now))
+        })
+        .await
+        {
             otel_warn!(
                 "quiver.ownership.heartbeat",
                 error = %e,
@@ -9015,6 +9021,58 @@ mod tests {
                 other => panic!("unexpected error {other}"),
             }
             assert_eq!(test_support::read(dir.path()), Some(theirs));
+        }
+
+        /// Records the names of the events it receives.
+        struct EventNames(Arc<Mutex<Vec<&'static str>>>);
+
+        impl tracing::Subscriber for EventNames {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                self.0.lock().push(event.metadata().name());
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        /// Scenario: The calling thread has its own `tracing` subscriber, as
+        /// each pipeline thread does, and a due heartbeat finds that another
+        /// instance has taken the claim over.
+        /// Guarantees: The heartbeat's fencing event, logged on a
+        /// blocking-pool thread, reaches the calling thread's subscriber.
+        #[tokio::test]
+        async fn heartbeat_logs_reach_the_callers_subscriber() {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let _subscriber = tracing::subscriber::set_default(EventNames(events.clone()));
+            let dir = tempdir().expect("tempdir");
+            let config = wal_only_config(dir.path());
+            let interval = config.ownership.heartbeat_interval;
+            let engine = QuiverEngine::open(config, test_budget())
+                .await
+                .expect("open");
+            let ours = test_support::read(dir.path()).expect("marker");
+            let h0 = UNIX_EPOCH + Duration::from_millis(ours.heartbeat_unix_ms);
+            let theirs = crate::ownership::Marker {
+                generation: ours.generation + 1,
+                ..test_support::foreign_marker(h0, false)
+            };
+            test_support::write(dir.path(), &theirs);
+            events.lock().clear();
+
+            let _ = engine
+                .maintain_at(h0 + interval)
+                .await
+                .expect_err("maintain after the claim was lost");
+
+            let names = events.lock().clone();
+            assert!(names.contains(&"quiver.ownership.fenced"), "{names:?}");
         }
 
         /// Scenario: An engine has a synced bundle in its WAL and is still
