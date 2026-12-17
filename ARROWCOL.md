@@ -31,7 +31,7 @@ Note that commits ported from the prototype fork (`mdrakiburrahman/otel-arrow`) 
 | W2 | Quiver WAL and segment compression | Upstream-5 | none (new) | a4d564c0 | | |
 | W3 | Upstream ACK after WAL sync | Upstream-5 | none (new) | 891759cb | | |
 | F1 | Forward after ingest | Upstream-6 | none (new) | d75aa6c1 | | |
-| G1 | Quiver data directory ownership (#3455) | Upstream-8 | none (new) | 1b13fb87 | | |
+| G1 | Quiver data directory ownership (#3455) | Upstream-8 | none (new) | 1b13fb87, dc398ace | | |
 | G2 | Quiver fencing of a previous data directory owner, including late writes (#3455) | Upstream-8 | none (new); abcaf1a7 (follow-up) | 80f24f4a, 165a85ea | | |
 | G3 | `durable_buffer` storage directory handoff during a live `replace` | Upstream-8 | none (new) | e362fa1d | | |
 | Q7 | Quiver ingest benchmark budget matches engine configuration | none (benchmark fix) | 1a4623a8 | 2774dd35 | [#4816](https://github.com/open-telemetry/otel-arrow/pull/4816) | 30f0fc04 |
@@ -45,7 +45,7 @@ Note that commits ported from the prototype fork (`mdrakiburrahman/otel-arrow`) 
 | P2 | Parquet exporter external file backends (playground support) | none yet | d1d3d8f5 (part) | ff0602d9 | | |
 | V1 | `durable_buffer` rejects invalid runtime controls and unknown fields | none yet | 554ed4fb (part) | bd4316b3 | | |
 | S1 | Guarded inbox keeps the shutdown deadline when pdata closes | none yet | none (new) | 69749f8f, e7a99358 | | |
-| Q8 | Quiver startup recovery runs off the pipeline thread | Upstream-24 | none (new) | 565ae50d | | |
+| Q8 | Quiver startup recovery runs off the pipeline thread | Upstream-24 | none (new) | 565ae50d, 0f563f0a | | |
 
 Q4 stays on this branch until an upstream consumer exists.
 
